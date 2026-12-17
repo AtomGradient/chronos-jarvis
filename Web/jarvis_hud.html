@@ -178,7 +178,7 @@
         </div>
 
         <div class="btn-row">
-          <button class="ptt" id="duplexBtn" onclick="toggleDuplex()">🟢 开启全双工连续对话 (RK1828 免唤醒打断)</button>
+          <button class="ptt" id="duplexBtn" onclick="toggleDuplex()">🟢 开启全双工连续对话 (WebAudio 免唤醒打断)</button>
           <button id="pttBtn">🎙 按住单次说话</button>
           <button class="stop" id="stopBtn">⏹ 打断播报 (Barge-In)</button>
         </div>
@@ -249,7 +249,7 @@
         <pre class="capsule" id="capsuleBox">(尚无路由记录)</pre>
       </details>
       <details style="margin-top:8px;">
-        <summary>展开查看硬件拓扑与异构资源择优回执 (Contract J)</summary>
+        <summary>展开查看认识论双层仲裁与防投毒遥测 (.v9ek + 0x100 VSP1)</summary>
         <pre class="capsule" id="placementBox">(等待状态同步)</pre>
       </details>
     </div>
@@ -348,7 +348,7 @@ function applyStatusSnapshot(s) {
       : (isPending ? "（本轮路由胶囊待定…）" : (dm !== "LAB_SHOWCASE" ? "（当前披露档位已隐藏记忆胶囊原文）" : "(尚无路由记录)"));
   }
   const pb = document.getElementById("placementBox");
-  if (pb) pb.textContent = s.placement ? JSON.stringify(s.placement, null, 2) : "(等待状态同步)";
+  if (pb) pb.textContent = (s.epistemic_telemetry || s.placement) ? JSON.stringify(s.epistemic_telemetry || s.placement, null, 2) : "(等待状态同步)";
 
   syncSpeakerOptions(s.tts_voices, s.speaker, s.tts_default_voice);
   const discBtn = document.getElementById("discBtn");
@@ -567,7 +567,7 @@ pttBtn.addEventListener("pointerup", e => { e.preventDefault(); stopPtt(); });
 pttBtn.addEventListener("pointercancel", e => { e.preventDefault(); stopPtt(); });
 
 
-// RK1828 v2.0 Continuous Full-Duplex VAD + Echo-Cancelled Instant Barge-In in Browser
+// WebAudio Continuous Full-Duplex VAD + Echo-Cancelled Instant Barge-In in Browser
 let duplexOn = false, dxStream = null, dxCtx = null, dxProc = null;
 let dxPreRoll = [], dxCaptured = [], dxRecording = false, dxAbove = 0, dxSilent = 0, dxBg = 0.008;
 let dxHistory = [], dxPlayCtx = null, dxActiveSrcs = [], dxEpoch = 0;
@@ -589,7 +589,7 @@ async function toggleDuplex() {
     if (dxCtx) await dxCtx.close();
     dxCtx = null;
     btn.classList.remove("rec");
-    btn.textContent = "🟢 开启全双工连续对话 (RK1828 免唤醒打断)";
+    btn.textContent = "🟢 开启全双工连续对话 (WebAudio 免唤醒打断)";
     return;
   }
   try {

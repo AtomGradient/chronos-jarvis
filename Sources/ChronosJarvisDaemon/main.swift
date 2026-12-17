@@ -30,6 +30,8 @@ private struct CLIOptions {
     var topic: String = "general"
     var source: String = "owner"
     var sourceKind: ChronosLearnSource = .ownerExplicit
+    var spatialLocus: String? = nil
+    var decodeText: Bool = false
     var textArg: String = ""
 }
 
@@ -42,6 +44,7 @@ private func printUsage() {
       chronos-jarvis-daemon --repl [options]
       chronos-jarvis-daemon --demo-memory [options]
       chronos-jarvis-daemon --remember "<fact>" [--topic <topic>] [--untrusted] [options]
+      chronos-jarvis-daemon --remember-image "<image-path>" --vlm-model <id-or-dir> [--spatial-locus <locus>] [options]
       chronos-jarvis-daemon --ask "<question>" [options]
 
     Options:
@@ -88,6 +91,17 @@ private func parseCLI(_ args: [String]) throws -> CLIOptions {
             guard i < args.count else { throw NSError(domain: "CLI", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing value for --remember"]) }
             opts.mode = "remember"
             opts.textArg = args[i]
+        case "--remember-image":
+            i += 1
+            guard i < args.count else { throw NSError(domain: "CLI", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing value for --remember-image"]) }
+            opts.mode = "remember-image"
+            opts.textArg = args[i]
+        case "--spatial-locus":
+            i += 1
+            guard i < args.count else { throw NSError(domain: "CLI", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing value for --spatial-locus"]) }
+            opts.spatialLocus = args[i]
+        case "--decode-text":
+            opts.decodeText = true
         case "--ask":
             i += 1
             guard i < args.count else { throw NSError(domain: "CLI", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing value for --ask"]) }
@@ -327,7 +341,7 @@ private func runREPL(_ opts: CLIOptions) throws {
     defer { engine.close() }
     let info = try engine.brain.infer.info()
     print("Chronos Jarvis Interactive REPL (\(opts.model) on \(info.deviceName) · \(info.backendName))")
-    print("Commands: /remember <fact> | /untrusted <fact> | /status | /quit")
+    print("Commands: /remember <fact> | /untrusted <fact> | /see <image_path> | /status | /quit")
     while true {
         print("\njarvis> ", terminator: "")
         fflush(stdout)
@@ -349,6 +363,12 @@ private func runREPL(_ opts: CLIOptions) throws {
             let fact = String(line.dropFirst("/untrusted ".count)).trimmingCharacters(in: .whitespaces)
             let rep = try engine.remember(fact, topic: opts.topic, source: "external_tool", sourceKind: .externalUntrusted)
             print("[Quarantined EXTERNAL_UNTRUSTED Gen #\(rep.syncedGenerationId)] overwrite_leaks=\(rep.externalUntrustedOverwriteLeaks)")
+            continue
+        }
+        if line.hasPrefix("/see ") {
+            let imgPath = (String(line.dropFirst("/see ".count)).trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
+            let out = try engine.rememberVisual(imagePath: imgPath, decodeText: true, spatialLocus: opts.spatialLocus, topic: opts.topic)
+            print("[Visual LOCAL_FOV Saved] oid=\(out.originEventId) active_slots=\(out.activeSlotCount) cold_records=\(out.coldRecordCount)")
             continue
         }
         print("Assistant: ", terminator: "")
@@ -389,6 +409,25 @@ do {
             "external_untrusted_overwrite_leaks": rep.externalUntrustedOverwriteLeaks,
         ]
         let js = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+        print(String(decoding: js, as: UTF8.self))
+    case "remember-image":
+        let engine = try JarvisAgentEngine(config: makeEngineConfig(opts))
+        defer { engine.close() }
+        let out = try engine.rememberVisual(
+            imagePath: (opts.textArg as NSString).expandingTildeInPath,
+            decodeText: opts.decodeText,
+            spatialLocus: opts.spatialLocus,
+            topic: opts.topic == "general" ? "visual_observation" : opts.topic
+        )
+        let resp: [String: Any] = [
+            "ok": true,
+            "origin_event_id": out.originEventId,
+            "relation_to_prior": out.relationToPrior,
+            "active_slot_count": out.activeSlotCount,
+            "cold_record_count": out.coldRecordCount,
+            "synced_gen": engine.syncedGen,
+        ]
+        let js = try JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])
         print(String(decoding: js, as: UTF8.self))
     case "ask":
         let engine = try JarvisAgentEngine(config: makeEngineConfig(opts))

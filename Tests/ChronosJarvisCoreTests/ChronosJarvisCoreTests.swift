@@ -103,4 +103,72 @@ final class ChronosJarvisCoreTests: XCTestCase {
             XCTAssertTrue(ood.zeroGateActive)
         }
     }
+
+    func testWavChunkParserResamplingAndUntrustedSourceParsing() {
+        // 1. Non-WAV ASCII JSON (>44 bytes) must be strictly rejected with []
+        let badJSON = Data("{\"not_a_wav\":\"plain ascii json payload exceeding forty four bytes!!\"}".utf8)
+        XCTAssertTrue(JarvisAgentEngine.decodeWavToMono16kFloat32(badJSON).isEmpty)
+        XCTAssertTrue(JarvisAgentEngine.decodeRawFloat32LE(Data([1, 2, 3, 4, 5])).isEmpty)
+
+        // 2. macOS CoreAudio-style WAV with FLLR chunk before data + IEEE Float32 (formatTag=3) @ 16 kHz
+        var wavF32 = Data()
+        func appendASCII(_ s: String) { wavF32.append(contentsOf: s.utf8) }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wavF32.append(contentsOf: $0) }
+        }
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wavF32.append(contentsOf: $0) }
+        }
+        let samplesF32: [Float] = [0.25, -0.5, 0.75, -0.125]
+        let fllrPayload = Data(repeating: 0x00, count: 64)
+        let dataBytes = UInt32(samplesF32.count * 4)
+        let riffBytes = UInt32(4 + (8 + 16) + (8 + fllrPayload.count) + (8 + Int(dataBytes)))
+        appendASCII("RIFF"); appendU32(riffBytes); appendASCII("WAVE")
+        appendASCII("fmt "); appendU32(16); appendU16(3); appendU16(1)
+        appendU32(16000); appendU32(64000); appendU16(4); appendU16(32)
+        appendASCII("FLLR"); appendU32(UInt32(fllrPayload.count)); wavF32.append(fllrPayload)
+        appendASCII("data"); appendU32(dataBytes)
+        for s in samplesF32 {
+            appendU32(s.bitPattern)
+        }
+        let decodedF32 = JarvisAgentEngine.decodeWavToMono16kFloat32(wavF32)
+        XCTAssertEqual(decodedF32.count, 4)
+        for i in 0..<4 {
+            XCTAssertEqual(decodedF32[i], samplesF32[i], accuracy: 1e-6)
+        }
+
+        // 3. Stereo 24 kHz Int16 WAV downmixes to mono and resamples 24k -> 16k (300 frames -> 200 frames)
+        var wav24k = Data()
+        let frames24k = 300
+        let data24kBytes = UInt32(frames24k * 2 * 2)
+        wav24k.append(contentsOf: "RIFF".utf8)
+        var r24 = (UInt32(36) + data24kBytes).littleEndian
+        withUnsafeBytes(of: &r24) { wav24k.append(contentsOf: $0) }
+        wav24k.append(contentsOf: "WAVEfmt ".utf8)
+        for v: UInt32 in [16] { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav24k.append(contentsOf: $0) } }
+        for v: UInt16 in [1, 2] { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav24k.append(contentsOf: $0) } }
+        for v: UInt32 in [24000, 96000] { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav24k.append(contentsOf: $0) } }
+        for v: UInt16 in [4, 16] { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav24k.append(contentsOf: $0) } }
+        wav24k.append(contentsOf: "data".utf8)
+        var d24 = data24kBytes.littleEndian
+        withUnsafeBytes(of: &d24) { wav24k.append(contentsOf: $0) }
+        for _ in 0..<frames24k {
+            var left = Int16(8192).littleEndian   // +0.25
+            var right = Int16(24576).littleEndian // +0.75 -> mono avg +0.50
+            withUnsafeBytes(of: &left) { wav24k.append(contentsOf: $0) }
+            withUnsafeBytes(of: &right) { wav24k.append(contentsOf: $0) }
+        }
+        let decoded16k = JarvisAgentEngine.decodeWavToMono16kFloat32(wav24k)
+        XCTAssertEqual(decoded16k.count, 200)
+        XCTAssertEqual(decoded16k[100], 0.5, accuracy: 1e-4)
+
+        // 4. Unified zero-trust source_kind parsing across {"untrusted": true} and {"source_kind": ...}
+        XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: ["untrusted": true]), .externalUntrusted)
+        XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: ["source_kind": "external_untrusted"]), .externalUntrusted)
+        XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: ["source_kind": 2]), .externalUntrusted)
+        XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: ["source_kind": "passive_observe"]), .passiveObserve)
+        XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: [:]), .ownerExplicit)
+    }
 }

@@ -20,13 +20,19 @@ echo "[1/4] Building SwiftPM targets (chronos-jarvis-daemon + chronos-jarvis-men
 
 BIN_DIR="$(cd "$ROOT_DIR" && swift build -c release --show-bin-path)"
 
-echo "[2/4] Compiling CoreAudio VoiceProcessingIO Barge-In Daemon & running self-tests ..."
+echo "[2/4] Compiling CoreAudio VoiceProcessingIO Barge-In Daemon & running ASan+UBSan self-tests ..."
 mkdir -p "$BUILD_OUT"
+clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+  "$ROOT_DIR/Native/jarvis_bargein_daemon.cpp" \
+  -framework AudioToolbox -framework CoreAudio -framework ApplicationServices \
+  -o "$BUILD_OUT/jarvis_bargein_daemon_asan"
+"$BUILD_OUT/jarvis_bargein_daemon_asan" --self-test
+rm -rf "$BUILD_OUT/jarvis_bargein_daemon_asan" "$BUILD_OUT/jarvis_bargein_daemon_asan.dSYM"
+
 clang++ -std=c++17 -O3 -Wall -Wextra -Werror \
   "$ROOT_DIR/Native/jarvis_bargein_daemon.cpp" \
   -framework AudioToolbox -framework CoreAudio -framework ApplicationServices \
   -o "$BUILD_OUT/jarvis_bargein_daemon"
-
 "$BUILD_OUT/jarvis_bargein_daemon" --self-test
 "$BIN_DIR/chronos-jarvis-menubar" --self-test-ptt
 "$BIN_DIR/chronos-jarvis-menubar" --self-test-launch-args

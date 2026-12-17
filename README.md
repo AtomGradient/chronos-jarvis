@@ -158,7 +158,7 @@ swift run -c release chronos-jarvis-daemon \
 ./scripts/build_macos_app.sh
 
 # 启动本地常驻大脑 (:8098) 并在浏览器打开全息诊断面板 http://127.0.0.1:8098/
-open --env JARVIS_MODEL="AtomGradient/Qwen3.5-Chronos-0.8B-4bit" ./build/Jarvis.app
+open --env JARVIS_MODEL="AtomGradient/Qwen3.5-Chronos-0.8B-4bit" --env JARVIS_CACHE_DIR="$PWD/.models" ./build/Jarvis.app
 ```
 
 - **全局快捷键**：短按 `⌃⌥Space` 唤出/收起菜单栏迷你面板；长按 `⌃⌥Space` 录音对讲（松开即识别回答）。
@@ -196,6 +196,10 @@ swift run -c release chronos-jarvis-daemon \
 
 # 另起终端连接 macOS CoreAudio VoiceProcessingIO 全双工打断守护进程
 ./build/jarvis_bargein_daemon --server-url http://127.0.0.1:8098
+
+# 可选：挂载 VLM 视觉模型直接将图像连续隐态写入 LOCAL_FOV 空间记忆（零文本中介）
+# swift run -c release chronos-jarvis-daemon --cache-dir "$PWD/.models" --state-dir "$PWD/state_voice" \
+#   --vlm-model AtomGradient/Qwen3.5-Chronos-2B-VLM-4bit --remember-image ./desk_snapshot.jpg --spatial-locus desk_a
 ```
 
 ---
@@ -255,7 +259,7 @@ This single command verifies on Apple Metal:
 
 ```bash
 ./scripts/build_macos_app.sh
-open --env JARVIS_MODEL="AtomGradient/Qwen3.5-Chronos-0.8B-4bit" ./build/Jarvis.app
+open --env JARVIS_MODEL="AtomGradient/Qwen3.5-Chronos-0.8B-4bit" --env JARVIS_CACHE_DIR="$PWD/.models" ./build/Jarvis.app
 ```
 
 ---

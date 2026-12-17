@@ -246,13 +246,7 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
 
         switch (req.method, req.path) {
         case ("GET", "/health"):
-            Self.writeJSON(fd: fd, object: [
-                "ok": true,
-                "sdk": "ChronosKit",
-                "version": "0.6.16",
-                "status": engine.currentStatus,
-                "synced_gen": engine.syncedGen,
-            ])
+            Self.writeJSON(fd: fd, object: engine.healthJSONObject())
 
         case ("GET", "/"):
             if let path = hudHtmlPath, let htmlData = try? Data(contentsOf: URL(fileURLWithPath: path)) {
@@ -266,10 +260,7 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
             Self.writeJSON(fd: fd, object: engine.statusJSONObject())
 
         case ("GET", "/api/levels"):
-            Self.writeJSON(fd: fd, object: [
-                "mic_rms": engine.micRmsNorm,
-                "speaker_rms": engine.speakerRmsNorm,
-            ])
+            Self.writeJSON(fd: fd, object: engine.levelsJSONObject())
 
         case ("POST", "/api/config"):
             let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
@@ -293,20 +284,9 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                 return
             }
             let topic = (obj["topic"] as? String) ?? "general"
-            let source = (obj["source"] as? String) ?? "owner"
-            let rawKind = (obj["source_kind"] as? String)?.lowercased() ?? "owner_explicit"
-            let sourceKind: ChronosLearnSource = {
-                switch rawKind {
-                case "external_untrusted", "untrusted", "2":
-                    return .externalUntrusted
-                case "passive_observe", "passive", "1":
-                    return .passiveObserve
-                case "pending_telemetry", "pending", "3":
-                    return .pendingTelemetry
-                default:
-                    return .ownerExplicit
-                }
-            }()
+            let sourceKind = JarvisAgentEngine.parseLearnSourceKind(from: obj)
+            let defaultSource = (sourceKind == .externalUntrusted) ? "external_untrusted" : "owner"
+            let source = (obj["source"] as? String) ?? defaultSource
             do {
                 let rep = try engine.remember(text, topic: topic, source: source, sourceKind: sourceKind)
                 Self.writeJSON(fd: fd, object: [
@@ -327,6 +307,33 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                 ])
             } catch {
                 Self.writeJSON(fd: fd, status: 500, object: ["ok": false, "error": error.localizedDescription])
+            }
+
+        case ("POST", "/api/remember_visual"), ("POST", "/v1/vision/observe"):
+            let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+            guard let imagePath = obj["image_path"] as? String, !imagePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                Self.writeJSON(fd: fd, status: 400, object: ["ok": false, "error": "Missing non-empty 'image_path'"])
+                return
+            }
+            let decodeText = (obj["decode_text"] as? Bool) ?? false
+            let topic = (obj["topic"] as? String) ?? "visual_observation"
+            let spatialLocus = obj["spatial_locus"] as? String
+            do {
+                let out = try engine.rememberVisual(
+                    imagePath: (imagePath as NSString).expandingTildeInPath,
+                    decodeText: decodeText,
+                    spatialLocus: spatialLocus,
+                    topic: topic
+                )
+                Self.writeJSON(fd: fd, object: [
+                    "ok": true,
+                    "origin_event_id": out.originEventId,
+                    "relation_to_prior": out.relationToPrior,
+                    "active_slot_count": out.activeSlotCount,
+                    "cold_record_count": out.coldRecordCount,
+                ])
+            } catch {
+                Self.writeJSON(fd: fd, status: 503, object: ["ok": false, "error": error.localizedDescription])
             }
 
         case ("POST", "/api/ask"), ("POST", "/api/ask_text"):
@@ -401,9 +408,9 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
             }
 
         case ("POST", "/v1/audio/transcriptions"):
-            let samples = JarvisAgentEngine.decodeWavInt16ToFloat32(req.body)
+            let samples = JarvisAgentEngine.decodeWavToMono16kFloat32(req.body)
             guard !samples.isEmpty else {
-                Self.writeJSON(fd: fd, status: 400, object: ["error": "Empty or malformed 16-bit PCM WAV"])
+                Self.writeJSON(fd: fd, status: 400, object: ["error": "Empty or malformed RIFF/WAVE audio"])
                 return
             }
             do {
@@ -418,23 +425,27 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
             }
 
         case ("POST", "/api/ask_audio"):
-            let sampleCount = req.body.count / MemoryLayout<Float>.size
-            guard sampleCount > 0 else {
-                Self.writeJSON(fd: fd, status: 400, object: ["ok": false, "error": "Empty float32 PCM payload"])
+            let samples = JarvisAgentEngine.decodeRawFloat32LE(req.body)
+            guard !samples.isEmpty else {
+                Self.writeJSON(fd: fd, status: 400, object: ["ok": false, "error": "Empty or misaligned float32 PCM payload"])
                 return
-            }
-            var samples = [Float](repeating: 0.0, count: sampleCount)
-            req.body.withUnsafeBytes { rawBuf in
-                if let base = rawBuf.baseAddress?.assumingMemoryBound(to: Float.self) {
-                    for i in 0..<sampleCount { samples[i] = base[i] }
-                }
             }
             do {
                 let asrOut = try engine.transcribePCM16k(samples)
-                let turn = try engine.ask(asrOut.text, bypassWake: true, source: "ptt_audio")
+                let cleanedText = asrOut.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanedText.isEmpty else {
+                    Self.writeJSON(fd: fd, object: [
+                        "ok": true,
+                        "transcript": "",
+                        "answer": "",
+                        "routed_slot_count": 0,
+                    ])
+                    return
+                }
+                let turn = try engine.ask(cleanedText, bypassWake: true, source: "ptt_audio")
                 Self.writeJSON(fd: fd, object: [
                     "ok": true,
-                    "transcript": asrOut.text,
+                    "transcript": cleanedText,
                     "answer": turn.cleanAnswer,
                     "routed_slot_count": turn.routedSlotCount,
                 ])
@@ -496,10 +507,10 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
             }
 
         case ("POST", "/idle_consolidate"):
+            let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+            let phase = (obj["phase"] as? NSNumber)?.int32Value ?? 2
             do {
-                let isoNow = ISO8601DateFormatter().string(from: Date())
-                _ = try engine.brain.learn.replay(nowUtcIso: isoNow, phaseLevel: 2)
-                _ = try engine.brain.save(stateDir: engine.config.stateDir)
+                try engine.idleConsolidate(phaseLevel: phase)
                 Self.writeJSON(fd: fd, object: ["ok": true])
             } catch {
                 Self.writeJSON(fd: fd, status: 500, object: ["ok": false, "error": error.localizedDescription])

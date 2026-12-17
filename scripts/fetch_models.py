@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 AtomGradient. All rights reserved.
-"""Anonymous Hugging Face model fetch helper with optional local shard hard-linking (`os.link`).
+"""Anonymous Hugging Face model fetch helper with verified local shard hard-linking (`os.link`).
 
 Downloads `manifest.json`, config/tokenizer files, `.v9rk`, and shared `.v9ek` anonymously
 from public endpoints (`https://huggingface.co/AtomGradient/<slug>/resolve/main/...` and
 `https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16/...`) while verifying
-every file's SHA-256 against `manifest.json`. If `--reuse-weights-from <local-cache-dir>` is
-supplied and already holds a `.safetensors` file matching the remote manifest's SHA-256,
-it creates an `os.link` hard-link (zero bandwidth waste, zero file duplication).
+every file's SHA-256 against `manifest.json`. If local caches (`~/.cache/chronos/models`,
+`~/.cache/huggingface/hub`, or `--reuse-weights-from <dir>`) already hold a `.safetensors`
+shard matching the remote manifest's exact byte size and SHA-256, it creates an `os.link`
+hard-link (zero bandwidth waste, zero file duplication, zero symlinks).
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import urllib.request
 HF_BASE = "https://huggingface.co/AtomGradient"
 V9EK_URL = "https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16/chronos_epistemic_fast_kernel.v9ek"
 V9EK_FILENAME = "chronos_epistemic_fast_kernel.v9ek"
+V9EK_MAGIC = b"V9EK"
 
 
 def sha256_file(path: Path) -> str:
@@ -38,11 +40,25 @@ def sha256_file(path: Path) -> str:
 
 def download_url(url: str, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        dst.unlink()
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
     req = urllib.request.Request(url, headers={"User-Agent": "chronos-jarvis-fetcher/0.6.16"})
     with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
         shutil.copyfileobj(resp, out)
     os.replace(tmp, dst)
+
+
+def is_valid_v9ek_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        if path.stat().st_size < 1024:
+            return False
+        with path.open("rb") as fh:
+            return fh.read(4) == V9EK_MAGIC
+    except OSError:
+        return False
 
 
 def find_local_matching_shard(
@@ -54,17 +70,21 @@ def find_local_matching_shard(
     dst_parent_dev: int,
 ) -> Path | None:
     filename = Path(rel_name).name
+    slug_aliases = [slug]
+    alt_slug = slug.replace("-Chronos-", "-")
+    if alt_slug != slug:
+        slug_aliases.append(alt_slug)
+
     fast_candidates: list[Path] = []
     for root in roots:
         if not root.exists():
             continue
-        fast_candidates.extend(
-            [
-                root / slug / rel_name,
-                root / slug / filename,
-                root / "blobs" / expected_sha256,
-            ]
-        )
+        for alias in slug_aliases:
+            fast_candidates.append(root / alias / rel_name)
+            fast_candidates.append(root / alias / filename)
+            fast_candidates.append(root / f"models--AtomGradient--{alias}" / "blobs" / expected_sha256)
+        fast_candidates.append(root / "blobs" / expected_sha256)
+        fast_candidates.extend(sorted(root.glob(f"models--*/blobs/{expected_sha256}")))
 
     checked: set[Path] = set()
 
@@ -96,8 +116,8 @@ def find_local_matching_shard(
     for root in roots:
         if not root.exists():
             continue
-        # Avoid full recursive scan over massive Hugging Face hub root if blobs/<sha> already missed
-        if (root / "blobs").is_dir() and root.name == "hub":
+        # Skip full recursive scan on Hugging Face hub root after direct models--*/blobs/<sha256> lookup
+        if root.name == "hub" and ((root / "blobs").is_dir() or any(root.glob("models--*"))):
             continue
         for cand in root.rglob(filename):
             hit = _verify(cand)
@@ -106,8 +126,21 @@ def find_local_matching_shard(
     return None
 
 
+def resolve_safe_relpath(dest_dir: Path, rel_name: str) -> Path:
+    rel_path = Path(rel_name)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"Unsafe relative path in manifest: {rel_name!r}")
+    resolved_base = dest_dir.resolve()
+    target = (resolved_base / rel_path).resolve(strict=False)
+    if target != resolved_base and resolved_base not in target.parents:
+        raise ValueError(f"Path escapes destination directory: {rel_name!r}")
+    return dest_dir / rel_path
+
+
 def fetch_model(slug_or_id: str, cache_root: Path, weight_donor_roots: list[Path]) -> None:
     slug = slug_or_id.split("/")[-1]
+    if not slug or slug in (".", ".."):
+        raise ValueError(f"Invalid model identifier: {slug_or_id!r}")
     dest_dir = cache_root / slug
     dest_dir.mkdir(parents=True, exist_ok=True)
     dst_dev = dest_dir.stat().st_dev
@@ -138,7 +171,7 @@ def fetch_model(slug_or_id: str, cache_root: Path, weight_donor_roots: list[Path
         raise RuntimeError(f"No verifiable files found in {mf_url}")
 
     for rel_name, expected_sha, expected_bytes in items:
-        target = dest_dir / rel_name
+        target = resolve_safe_relpath(dest_dir, rel_name)
         if target.is_file() and not target.is_symlink() and sha256_file(target) == expected_sha:
             print(f"  [hit]  {rel_name} (SHA-256 verified)")
             continue
@@ -173,9 +206,12 @@ def fetch_model(slug_or_id: str, cache_root: Path, weight_donor_roots: list[Path
                 raise RuntimeError(f"SHA-256 mismatch on {rel_name}: expected {expected_sha}, got {actual}")
 
     v9ek_dst = cache_root / V9EK_FILENAME
-    if not v9ek_dst.is_file():
+    if not is_valid_v9ek_file(v9ek_dst):
         print(f"[fetch] Anonymous GET {V9EK_URL}")
         download_url(V9EK_URL, v9ek_dst)
+        if not is_valid_v9ek_file(v9ek_dst):
+            v9ek_dst.unlink(missing_ok=True)
+            raise RuntimeError(f"Downloaded {V9EK_FILENAME} failed V9EK header validation")
     print(f"[ready] {slug} staged at {dest_dir} (v9ek={v9ek_dst.stat().st_size} B)")
 
 

@@ -541,8 +541,10 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let agentName: String
     private let agentHome: String
     private let modelPath: String
+    private let vlmModelPath: String
     private let ttsModelPath: String
     private let asrModelPath: String
+    private let cacheDirPath: String
     private let speaker: String
     private let toolCallFormat: String
     private let nativeBinPath: String
@@ -601,11 +603,13 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         port: Int, agentName: String, modelPath: String, disclosureMode: String,
         agentHome: String, hubURL: String, mirrorURL: String,
         ttsModelPath: String, asrModelPath: String, speaker: String,
-        toolCallFormat: String
+        toolCallFormat: String, cacheDirPath: String = "", vlmModelPath: String = ""
     ) -> [String] {
         var args = ["--daemon", "--port", "\(port)", "--agent-name", agentName, "--model", modelPath,
                     "--disclosure-mode", disclosureMode,
                     "--state-dir", "\(agentHome)/state_sync", "--hud-html", "\(agentHome)/jarvis_hud.html"]
+        if !cacheDirPath.isEmpty { args += ["--cache-dir", cacheDirPath] }
+        if !vlmModelPath.isEmpty { args += ["--vlm-model", vlmModelPath] }
         if !ttsModelPath.isEmpty { args += ["--tts-model", ttsModelPath] }
         if !asrModelPath.isEmpty { args += ["--asr-model", asrModelPath] }
         if !speaker.isEmpty { args += ["--speaker", speaker] }
@@ -631,10 +635,14 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             ?? (info["V9ModelPath"] as? String)
             ?? "AtomGradient/Qwen3.5-Chronos-0.8B-4bit"
         self.modelPath = Self.remapNonTccModelPath(rawModel, home: home)
+        let rawVlm = env["JARVIS_VLM_MODEL"] ?? env["V9_VLM_MODEL_PATH"] ?? (info["V9VlmModelPath"] as? String) ?? ""
+        self.vlmModelPath = rawVlm.isEmpty ? "" : Self.remapNonTccModelPath(rawVlm, home: home)
         let rawTts = env["JARVIS_TTS_MODEL"] ?? env["V9_TTS_MODEL_PATH"] ?? (info["V9TtsModelPath"] as? String) ?? ""
         self.ttsModelPath = rawTts.isEmpty ? "" : Self.remapNonTccModelPath(rawTts, home: home)
         let rawAsr = env["JARVIS_ASR_MODEL"] ?? env["V9_ASR_MODEL_PATH"] ?? (info["V9AsrModelPath"] as? String) ?? ""
         self.asrModelPath = rawAsr.isEmpty ? "" : Self.remapNonTccModelPath(rawAsr, home: home)
+        let rawCache = env["JARVIS_CACHE_DIR"] ?? (info["V9CacheDir"] as? String) ?? ""
+        self.cacheDirPath = rawCache.isEmpty ? "" : rawCache.replacingOccurrences(of: "~", with: home)
         self.speaker = env["JARVIS_SPEAKER"] ?? env["V9_SPEAKER"] ?? (info["V9Speaker"] as? String) ?? "serena"
         self.toolCallFormat = Self.parseStrictToolCallFormat(envVal: env["V9_TOOL_CALL_FORMAT"], infoVal: info["V9ToolCallFormat"])
         self.nativeBinPath = env["JARVIS_DAEMON_BIN"]
@@ -965,16 +973,32 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 port: port, agentName: agentName, modelPath: modelPath, disclosureMode: discMode,
                 agentHome: agentHome, hubURL: hubURL, mirrorURL: mirrorURL,
                 ttsModelPath: ttsModelPath, asrModelPath: asrModelPath, speaker: speaker,
-                toolCallFormat: toolCallFormat
+                toolCallFormat: toolCallFormat, cacheDirPath: cacheDirPath, vlmModelPath: vlmModelPath
             )
         } else {
             guard FileManager.default.isExecutableFile(atPath: pythonBin) else { return }
+            let bundleRepoRoot = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
+            let pyScriptCands = [
+                "\(agentHome)/python/jarvis_py_agent.py",
+                "\(bundleRepoRoot)/python/jarvis_py_agent.py",
+            ]
+            guard let pyScript = pyScriptCands.first(where: { FileManager.default.fileExists(atPath: $0) }) else { return }
+            let bundledHud = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/jarvis_hud.html").path
+            let hudCands = [
+                "\(agentHome)/Web/jarvis_hud.html",
+                bundledHud,
+                "\(bundleRepoRoot)/Web/jarvis_hud.html",
+            ]
             p.executableURL = URL(fileURLWithPath: pythonBin)
-            var pyArgs = ["python3", "-u", "\(agentHome)/python/jarvis_py_agent.py",
+            var pyArgs = ["python3", "-u", pyScript,
                           "--daemon", "--model", modelPath,
                           "--disclosure-mode", discMode, "--port", "\(port)",
-                          "--state-dir", "\(agentHome)/state_sync",
-                          "--hud-html", "\(agentHome)/Web/jarvis_hud.html", "--speaker", "serena"]
+                          "--state-dir", "\(agentHome)/state_sync", "--speaker", speaker]
+            if let resolvedHud = hudCands.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                pyArgs += ["--hud-html", resolvedHud]
+            }
+            if !cacheDirPath.isEmpty { pyArgs += ["--cache-dir", cacheDirPath] }
+            if !vlmModelPath.isEmpty { pyArgs += ["--vlm-model", vlmModelPath] }
             if !ttsModelPath.isEmpty { pyArgs += ["--tts-model", ttsModelPath] }
             if !asrModelPath.isEmpty { pyArgs += ["--asr-model", asrModelPath] }
             p.arguments = pyArgs

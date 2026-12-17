@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 AtomGradient. All rights reserved.
 
+#if canImport(ChronosInferC)
+import ChronosInferC
+#endif
 import ChronosInferKit
 import ChronosKit
 import ChronosLearnKit
@@ -123,15 +126,20 @@ public struct JarvisHistoryItem: Sendable, Codable, Equatable {
 /// Uses zero private Chronos headers:
 /// - `ChronosBrain` (`ChronosLearnSession` + `ChronosInferSession` + `0x100 VSP1` latent slow arbiter + `.v9ek` fast kernel)
 /// - Optional `ChronosVLMSession`, `ChronosASRSession`, `ChronosTTSSession`
+/// - Strict two-lock concurrency: `computeLock` serializes all Metal/FFI execution single-flight while
+///   `stateLock` serves `/health`, `/api/status`, `/api/levels`, and `/v1/audio/interrupt` with zero blocking.
 public final class JarvisAgentEngine: @unchecked Sendable {
     public let config: JarvisEngineConfig
     public let brain: ChronosBrain
     public private(set) var tts: ChronosTTSSession?
 
-    private let lock = NSRecursiveLock()
+    /// Serializes all stateful Metal / `ChronosBrain` / ASR / VLM / TTS operations single-flight.
+    private let computeLock = NSRecursiveLock()
+    /// Protects lightweight UI/HTTP telemetry state for non-blocking status polling & instant barge-in.
+    private let stateLock = NSLock()
     private var isClosed = false
 
-    // Live runtime state for MenuBar + HUD + VoiceProcessingIO Barge-In Daemon
+    // Live runtime state (protected by `stateLock`)
     public var agentName: String
     public var wakeWord: String
     public var speaker: String
@@ -160,10 +168,59 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public var history: [JarvisHistoryItem] = []
     private var activeEpoch: UInt64 = 1
 
+    // Cached FFI telemetry snapshot (refreshed under `computeLock`, read under `stateLock`)
+    private var cachedActiveHotSlots: Int32 = 0
+    private var cachedMaxHotSlots: Int32 = 32
+    private var cachedColdRecordCount: Int32 = 0
+    private var cachedBackendName: String = "metal"
+    private var cachedDeviceName: String = "macOS Apple Silicon"
+    private var cachedHasV9ek: Bool = false
+    private var cachedTier1Calls: UInt64 = 0
+    private var cachedTier2Calls: UInt64 = 0
+    private var cachedTier2GenTokens: UInt64 = 0
+    private var cachedPartialSupersedeEdges: UInt64 = 0
+    private var cachedHardContradictEdges: UInt64 = 0
+    private var cachedUntrustedTier2Triggers: UInt64 = 0
+    private var cachedUntrustedOverwriteLeaks: UInt64 = 0
+    private var cachedDualHiddenCalls: UInt64 = 0
+    private let hasASR: Bool
+    private let hasVLM: Bool
+    private let hasTTS: Bool
+
     private struct ResolvedLocalBundle {
         let modelDir: String
         let v9rkPath: String?
+        let visionV9rkPath: String?
         let v9ekPath: String?
+    }
+
+    private static func defaultCandidateModelRoots(stagingDir: String?, cacheDir: String?) -> [String] {
+        let home = NSHomeDirectory()
+        var roots: [String] = []
+        for explicit in [stagingDir, cacheDir] {
+            if let s = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                roots.append((s as NSString).expandingTildeInPath)
+            }
+        }
+        let cwd = FileManager.default.currentDirectoryPath
+        if !cwd.isEmpty && cwd != "/" {
+            roots.append(URL(fileURLWithPath: cwd, isDirectory: true).appendingPathComponent(".models", isDirectory: true).path)
+        }
+        if let argv0 = CommandLine.arguments.first, !argv0.isEmpty {
+            let exeDir = URL(fileURLWithPath: argv0).resolvingSymlinksInPath().deletingLastPathComponent()
+            var cursor = exeDir
+            for _ in 0..<4 {
+                cursor = cursor.deletingLastPathComponent()
+                if cursor.path != "/" {
+                    roots.append(cursor.appendingPathComponent(".models", isDirectory: true).path)
+                }
+            }
+        }
+        roots.append("\(home)/.cache/chronos/models")
+        roots.append("\(home)/Library/Caches/Chronos/models")
+
+        var seen = Set<String>()
+        return roots.filter { seen.insert($0).inserted }
     }
 
     private static func resolveLocalBundle(
@@ -172,7 +229,6 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         cacheDir: String?
     ) -> ResolvedLocalBundle? {
         let fm = FileManager.default
-        let home = NSHomeDirectory()
 
         func inspectCandidate(_ dirURL: URL, outerRoot: URL?) -> ResolvedLocalBundle? {
             var isDir: ObjCBool = false
@@ -187,6 +243,10 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             let v9rkCand = dirURL.appendingPathComponent(ChronosModelLoader.defaultV9rkFilename)
             let realV9rk = fm.fileExists(atPath: v9rkCand.path)
                 ? v9rkCand.resolvingSymlinksInPath().path
+                : nil
+            let visV9rkCand = dirURL.appendingPathComponent("chronos_coupling_vision.v9rk")
+            let realVisV9rk = fm.fileExists(atPath: visV9rkCand.path)
+                ? visV9rkCand.resolvingSymlinksInPath().path
                 : nil
 
             var v9ekCands: [URL] = [
@@ -204,6 +264,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             return ResolvedLocalBundle(
                 modelDir: realDir.path,
                 v9rkPath: realV9rk,
+                visionV9rkPath: realVisV9rk,
                 v9ekPath: realV9ek
             )
         }
@@ -220,17 +281,8 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
 
         let slug = spec.split(separator: "/").last.map(String.init) ?? spec
-        let rawRoots: [String?] = [
-            stagingDir,
-            cacheDir,
-            "\(home)/.cache/chronos/models",
-            "\(home)/Library/Caches/Chronos/models",
-        ]
-        for rawRoot in rawRoots {
-            guard let r = rawRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else {
-                continue
-            }
-            let rootURL = URL(fileURLWithPath: (r as NSString).expandingTildeInPath, isDirectory: true)
+        for rootPath in defaultCandidateModelRoots(stagingDir: stagingDir, cacheDir: cacheDir) {
+            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
             let candDir = rootURL.appendingPathComponent(slug, isDirectory: true)
             if let hit = inspectCandidate(candDir, outerRoot: rootURL) {
                 return hit
@@ -246,12 +298,13 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             .appendingPathComponent("em_cache", isDirectory: true).path
         try fm.createDirectory(atPath: effectiveEmCache, withIntermediateDirectories: true)
 
-        let openedBrain: ChronosBrain
-        if let local = Self.resolveLocalBundle(
+        let localPrimary = Self.resolveLocalBundle(
             config.modelIdOrPath,
             stagingDir: config.stagingDir,
             cacheDir: config.cacheDir
-        ) {
+        )
+        let openedBrain: ChronosBrain
+        if let local = localPrimary {
             openedBrain = try ChronosBrain(
                 modelPath: local.modelDir,
                 v9rkPath: local.v9rkPath,
@@ -281,7 +334,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             )
         }
 
-        // deterministic greedy sampling for reliable factual recall & tool grounding
+        // Deterministic greedy sampling for reliable factual recall & tool grounding
         try? openedBrain.infer.configureSampling(
             temperature: 0.0,
             topP: 1.0,
@@ -291,11 +344,13 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             disableThinking: true
         )
 
+        let loadedTts: ChronosTTSSession?
         do {
+            var attachedSensoryBridge = false
             if let vlmModel = config.vlmModelIdOrPath, !vlmModel.isEmpty {
                 let vlmSess: ChronosVLMSession
                 if let localVlm = Self.resolveLocalBundle(vlmModel, stagingDir: config.stagingDir, cacheDir: config.cacheDir) {
-                    vlmSess = try ChronosVLMSession(modelDir: localVlm.modelDir)
+                    vlmSess = try ChronosVLMSession(modelDir: localVlm.modelDir, v9rkPath: localVlm.visionV9rkPath)
                 } else {
                     vlmSess = try ChronosVLMSession.fromPretrained(
                         vlmModel,
@@ -304,12 +359,13 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                     )
                 }
                 try openedBrain.attachVLM(vlmSess, ownsVLM: true)
+                attachedSensoryBridge = true
             }
 
             if let asrModel = config.asrModelIdOrPath, !asrModel.isEmpty {
                 let asrSess: ChronosASRSession
                 if let localAsr = Self.resolveLocalBundle(asrModel, stagingDir: config.stagingDir, cacheDir: config.cacheDir) {
-                    asrSess = try ChronosASRSession(modelDir: localAsr.modelDir)
+                    asrSess = try ChronosASRSession(modelDir: localAsr.modelDir, v9rkPath: localAsr.v9rkPath)
                 } else {
                     asrSess = try ChronosASRSession.fromPretrained(
                         asrModel,
@@ -318,21 +374,36 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                     )
                 }
                 try openedBrain.attachASR(asrSess, ownsASR: true)
+                attachedSensoryBridge = true
             }
 
-            var loadedTts: ChronosTTSSession? = nil
+            // Re-anchor primary LLM `.v9rk` (`modality_kind=0`) after sensory bridges (`modality_kind=1..2`)
+            // so `modal_bridges[1..2]` stay registered while `0x100 VSP1` soft-prefix & P2 kernel remain active.
+            if attachedSensoryBridge {
+                let primaryV9rk = localPrimary?.v9rkPath
+                    ?? Self.resolveLocalBundle(
+                        config.modelIdOrPath,
+                        stagingDir: config.stagingDir,
+                        cacheDir: config.cacheDir
+                    )?.v9rkPath
+                if let rk = primaryV9rk, !rk.isEmpty {
+                    try? openedBrain.learn.loadV9rkBridge(path: rk)
+                }
+            }
+
+            var ttsCandidate: ChronosTTSSession? = nil
             if let ttsModel = config.ttsModelIdOrPath, !ttsModel.isEmpty {
                 if let localTts = Self.resolveLocalBundle(ttsModel, stagingDir: config.stagingDir, cacheDir: config.cacheDir) {
-                    loadedTts = try ChronosTTSSession(modelDir: localTts.modelDir)
+                    ttsCandidate = try ChronosTTSSession(modelDir: localTts.modelDir)
                 } else {
-                    loadedTts = try ChronosTTSSession.fromPretrained(
+                    ttsCandidate = try ChronosTTSSession.fromPretrained(
                         ttsModel,
                         stagingDir: config.stagingDir ?? config.cacheDir,
                         cacheDir: nil
                     )
                 }
             }
-            self.tts = loadedTts
+            loadedTts = ttsCandidate
         } catch {
             openedBrain.close()
             throw error
@@ -340,54 +411,160 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
         self.config = config
         self.brain = openedBrain
+        self.tts = loadedTts
+        self.hasASR = (openedBrain.asr != nil)
+        self.hasVLM = (openedBrain.vlm != nil)
+        self.hasTTS = (loadedTts != nil)
         self.agentName = config.agentName
         self.wakeWord = config.wakeWord
         self.speaker = config.speaker
         self.disclosureMode = config.disclosureMode
         self.requireWakeWord = config.requireWakeWord
 
-        if let info = try? openedBrain.learn.info() {
-            self.syncedGen = info.currentGenerationId
-            self.hotSha256 = info.hotCognitiveDigest
-        }
+        refreshCachedTelemetryUnderComputeLock()
     }
 
     deinit {
         close()
     }
 
+    private func requireOpenUnderComputeLock() throws {
+        stateLock.lock()
+        let closed = isClosed
+        stateLock.unlock()
+        if closed {
+            throw NSError(
+                domain: "ChronosJarvis.Closed",
+                code: -9,
+                userInfo: [NSLocalizedDescriptionKey: "JarvisAgentEngine is already closed"]
+            )
+        }
+    }
+
+    /// Refreshes cached FFI telemetry snapshot. Must be called while holding `computeLock` (or during `init`).
+    private func refreshCachedTelemetryUnderComputeLock(
+        savedGen: Int32? = nil,
+        savedDigest: String? = nil
+    ) {
+        let learnInfo = try? brain.learn.info()
+        let inferInfo = try? brain.infer.info()
+        let tel = try? brain.epistemicTelemetry()
+        let dualCalls = brain.dualHiddenCallCount
+
+        stateLock.lock()
+        if let g = savedGen {
+            syncedGen = g
+        } else if let info = learnInfo {
+            syncedGen = max(syncedGen, info.currentGenerationId)
+        }
+        if let d = savedDigest, !d.isEmpty {
+            hotSha256 = d
+        } else if let info = learnInfo, !info.hotCognitiveDigest.isEmpty {
+            hotSha256 = info.hotCognitiveDigest
+        }
+        if let info = learnInfo {
+            cachedActiveHotSlots = info.activeSlotCount
+            cachedMaxHotSlots = info.maxHotSlots
+            cachedColdRecordCount = info.coldRecordCount
+        }
+        if let inf = inferInfo {
+            cachedBackendName = inf.backendName
+            cachedDeviceName = inf.deviceName
+        }
+        if let t = tel {
+            cachedHasV9ek = t.hasV9ekFastKernel
+            cachedTier1Calls = t.tier1FastKernelInvocations
+            cachedTier2Calls = t.tier2LatentArbiterInvocations
+            cachedTier2GenTokens = t.tier2GeneratedTextTokens
+            cachedPartialSupersedeEdges = t.partialSpanSupersedeEdges
+            cachedHardContradictEdges = t.hardContradictEdges
+            cachedUntrustedTier2Triggers = t.externalUntrustedTier2SyncTriggers
+            cachedUntrustedOverwriteLeaks = t.externalUntrustedOverwriteLeaks
+        }
+        cachedDualHiddenCalls = dualCalls
+        stateLock.unlock()
+    }
+
     public func close() {
-        lock.lock()
+        // Signal atomic cancellation first so any in-flight Metal decode exits promptly before computeLock wait
+        stateLock.lock()
         if isClosed {
-            lock.unlock()
+            stateLock.unlock()
             return
         }
         isClosed = true
+        activeEpoch &+= 1
+        currentStatus = "STANDBY"
+        activeReplyPartial = ""
+        speakerRmsNorm = 0.0
+        stateLock.unlock()
+
+        brain.infer.cancel()
+        brain.vlm?.cancel()
+        brain.asr?.cancel()
+        tts?.cancel()
+
+        computeLock.lock()
         let ttsRef = tts
         tts = nil
-        lock.unlock()
         ttsRef?.destroy()
         brain.close()
+        computeLock.unlock()
     }
 
     public func currentEpoch() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return activeEpoch
     }
 
     @discardableResult
     public func interruptAudio(requestedEpoch: UInt64? = nil) -> UInt64 {
-        lock.lock()
+        stateLock.lock()
         activeEpoch &+= 1
         let ep = activeEpoch
         currentStatus = "STANDBY"
         activeReplyPartial = ""
         speakerRmsNorm = 0.0
-        lock.unlock()
+        stateLock.unlock()
         brain.infer.cancel()
         tts?.cancel()
         return ep
+    }
+
+    /// Parses sovereign vs untrusted source kind from HTTP JSON body (`source_kind` string/int OR `untrusted: true`).
+    public static func parseLearnSourceKind(from obj: [String: Any]) -> ChronosLearnSource {
+        if let untrustedBool = obj["untrusted"] as? Bool, untrustedBool {
+            return .externalUntrusted
+        }
+        if let untrustedNum = (obj["untrusted"] as? NSNumber)?.intValue, untrustedNum != 0 {
+            return .externalUntrusted
+        }
+        if let kindNum = (obj["source_kind"] as? NSNumber)?.int32Value, !(obj["source_kind"] is Bool) {
+            switch kindNum {
+            case 2:
+                return .externalUntrusted
+            case 1:
+                return .passiveObserve
+            case 3:
+                return .pendingTelemetry
+            default:
+                return .ownerExplicit
+            }
+        }
+        let rawKind = (obj["source_kind"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? "owner_explicit"
+        switch rawKind {
+        case "external_untrusted", "untrusted", "2":
+            return .externalUntrusted
+        case "passive_observe", "passive", "1":
+            return .passiveObserve
+        case "pending_telemetry", "pending", "3":
+            return .pendingTelemetry
+        default:
+            return .ownerExplicit
+        }
     }
 
     /// Sovereign or external memory ingestion (`OWNER_EXPLICIT`, `PASSIVE_OBSERVE`, or `EXTERNAL_UNTRUSTED` zero-trust isolation).
@@ -400,8 +577,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         spatialScope: ChronosLearnSpatialScope = .domainWide,
         spatialLocus: String? = nil
     ) throws -> JarvisIngestReport {
-        lock.lock()
-        defer { lock.unlock() }
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
 
         let outcome = try brain.remember(
             text,
@@ -413,10 +591,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             spatialLocus: spatialLocus
         )
         let saved = try brain.save(stateDir: config.stateDir)
-        syncedGen = saved.generationId
-        hotSha256 = saved.hotSha256
-
         let tel = try brain.epistemicTelemetry()
+        refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
+
         return JarvisIngestReport(
             originEventId: outcome.originEventId,
             relationToPrior: outcome.relationToPrior,
@@ -442,19 +619,105 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         spatialLocus: String? = nil,
         topic: String = "visual_observation"
     ) throws -> ChronosLearnIngestOutcome {
-        lock.lock()
-        defer { lock.unlock() }
-        let out = try brain.rememberVisual(
-            imagePath: imagePath,
-            decodeText: decodeText,
-            topic: topic,
-            spatialScope: .localFov,
-            spatialLocus: spatialLocus
-        )
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+
+        let out: ChronosLearnIngestOutcome
+        do {
+            out = try brain.rememberVisual(
+                imagePath: imagePath,
+                decodeText: decodeText,
+                topic: topic,
+                spatialScope: .localFov,
+                spatialLocus: spatialLocus
+            )
+        } catch let nsErr as NSError where nsErr.domain == ChronosVLMSession.errorDomain && nsErr.code > 0 {
+            #if canImport(ChronosInferC)
+            // ChronosInferKit v0.6.16 checks `rc != 0` instead of `rc < 0` on `v9_vlm_capture_visual_hidden_f32`
+            // (which returns positive `t_vis` on success after populating the vision cache). Complete the Plane A2 tap directly:
+            guard let vlmSession = brain.vlm,
+                  let rawPtr = Mirror(reflecting: vlmSession).children.first(where: { $0.label == "session" })?.value as? OpaquePointer else {
+                throw nsErr
+            }
+            var opts = V9VlmOptions()
+            v9_vlm_options_init(&opts)
+            opts.max_new_tokens = 0
+            opts.min_pixels = 65536
+            opts.max_pixels = 1048576
+
+            let (e0, hm, tVis, dVis): ([Float], [Float], Int32, Int32) = try imagePath.withCString { pathCStr in
+                var img = V9VlmImageInput()
+                v9_vlm_image_input_init(&img)
+                img.image_path_utf8 = pathCStr
+
+                var probeInfo = V9VlmHiddenTapInfo()
+                probeInfo.struct_size = MemoryLayout<V9VlmHiddenTapInfo>.stride
+                let probeRc = v9_vlm_capture_visual_hidden_f32(rawPtr, &img, &opts, nil, nil, nil, 0, &probeInfo)
+                if probeRc < 0 && probeRc != -28 {
+                    throw NSError(domain: ChronosVLMSession.errorDomain, code: Int(probeRc), userInfo: [NSLocalizedDescriptionKey: "v9_vlm_capture_visual_hidden_f32 probe failed (rc=\(probeRc))"])
+                }
+                let t = max(1, Int(probeInfo.visual_tokens))
+                let d = max(1, Int(probeInfo.hidden_size))
+                let cap = t * d
+                var e0Buf = [Float](repeating: 0, count: cap)
+                var hmBuf = [Float](repeating: 0, count: cap)
+                var hashBuf = [UInt64](repeating: 0, count: t)
+                var outInfo = V9VlmHiddenTapInfo()
+                outInfo.struct_size = MemoryLayout<V9VlmHiddenTapInfo>.stride
+                let rc = v9_vlm_capture_visual_hidden_f32(rawPtr, &img, &opts, &e0Buf, &hmBuf, &hashBuf, Int32(cap), &outInfo)
+                if rc < 0 {
+                    throw NSError(domain: ChronosVLMSession.errorDomain, code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "v9_vlm_capture_visual_hidden_f32 failed (rc=\(rc))"])
+                }
+                let actual = Int(outInfo.visual_tokens) * Int(outInfo.hidden_size)
+                if actual < e0Buf.count {
+                    e0Buf.removeSubrange(actual..<e0Buf.count)
+                    hmBuf.removeSubrange(actual..<hmBuf.count)
+                }
+                return (e0Buf, hmBuf, outInfo.visual_tokens, outInfo.hidden_size)
+            }
+            let caption = decodeText
+                ? (try vlmSession.describe(imagePath: imagePath, prompt: "Describe this image concisely.", maxNewTokens: 96).text)
+                : ""
+            out = try brain.learn.ingestExperienceV2(
+                ExperienceV2(
+                    source: "vlm_sensor",
+                    sourceKind: .passiveObserve,
+                    observedAtUtc: "NOW",
+                    topic: topic,
+                    text: caption,
+                    observationKind: .stateHead,
+                    spatialScope: .localFov,
+                    spatialLocus: spatialLocus,
+                    sensitivity: 0,
+                    validTtlSec: 0,
+                    epistemicPrecision: 1.0,
+                    modality: "vlm",
+                    dHidden: dVis,
+                    nTok: tVis,
+                    e0Hidden: e0,
+                    hmHidden: hm
+                )
+            )
+            #else
+            throw nsErr
+            #endif
+        }
         let saved = try brain.save(stateDir: config.stateDir)
-        syncedGen = saved.generationId
-        hotSha256 = saved.hotSha256
+        refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
         return out
+    }
+
+    /// Runs offline / quiet-wake consolidation replay (`phaseLevel = 1` SWR or `2` SWS) serialized under `computeLock`.
+    public func idleConsolidate(phaseLevel: Int32 = 2) throws {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        _ = try brain.learn.replay(nowUtcIso: isoNow, phaseLevel: phaseLevel)
+        let saved = try brain.save(stateDir: config.stateDir)
+        refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
     }
 
     /// Full conversational or programmatic turn with optional wake-word gating, memory routing, and `Split-Prefill` `ZERO_GATE`.
@@ -467,15 +730,19 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         maxNewTokens: Int32? = nil,
         onToken: ((String) -> Bool)? = nil
     ) throws -> JarvisTurnReport {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+
         let now = Date()
         let needWake: Bool
         let curWakeCfg: String
         let inFollowup: Bool
-        lock.lock()
+        stateLock.lock()
         needWake = self.requireWakeWord && !bypassWake
         curWakeCfg = self.wakeWord
         inFollowup = now < self.followupDeadline
-        lock.unlock()
+        stateLock.unlock()
 
         let effectiveQuery: String
         if needWake {
@@ -485,9 +752,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                 inFollowupWindow: inFollowup
             )
             if !dec.triggered {
-                lock.lock()
+                stateLock.lock()
                 lastOverheardTranscript = rawText
-                lock.unlock()
+                stateLock.unlock()
                 return JarvisTurnReport(
                     query: rawText,
                     rawAnswer: "",
@@ -505,12 +772,12 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             }
             if dec.wakeOnly {
                 let greeting = "我在，请说。"
-                lock.lock()
+                stateLock.lock()
                 followupDeadline = Date().addingTimeInterval(30.0)
                 lastTranscript = rawText
                 lastReply = greeting
                 lastOverheardTranscript = ""
-                lock.unlock()
+                stateLock.unlock()
                 return JarvisTurnReport(
                     query: rawText,
                     rawAnswer: greeting,
@@ -531,12 +798,12 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             effectiveQuery = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        lock.lock()
+        stateLock.lock()
         currentStatus = "THINKING"
         activeReplyPartial = ""
         lastOverheardTranscript = ""
         let isPrivate = self.privateSession
-        lock.unlock()
+        stateLock.unlock()
 
         var learnedGen: Int32 = 0
         if learnDeclarativeUpdate && !isPrivate {
@@ -545,21 +812,32 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
 
         let tokenLimit = maxNewTokens ?? config.maxNewTokens
-        let ans = try brain.ask(
-            effectiveQuery,
-            maxNewTokens: tokenLimit,
-            onToken: { [weak self] _, _, piece in
-                if let self = self {
-                    self.lock.lock()
-                    self.activeReplyPartial += piece
-                    self.lock.unlock()
+        let ans: ChronosBrainAnswer
+        do {
+            ans = try brain.ask(
+                effectiveQuery,
+                maxNewTokens: tokenLimit,
+                onToken: { [weak self] _, _, piece in
+                    if let self = self {
+                        self.stateLock.lock()
+                        self.activeReplyPartial += piece
+                        self.stateLock.unlock()
+                    }
+                    if let cb = onToken {
+                        return cb(piece)
+                    }
+                    return true
                 }
-                if let cb = onToken {
-                    return cb(piece)
-                }
-                return true
+            )
+        } catch {
+            stateLock.lock()
+            if currentStatus == "THINKING" {
+                currentStatus = "STANDBY"
             }
-        )
+            activeReplyPartial = ""
+            stateLock.unlock()
+            throw error
+        }
 
         let clean = JarvisWakeParser.cleanSpokenReply(ans.text)
         let displayReply = clean.isEmpty ? ans.text.trimmingCharacters(in: .whitespacesAndNewlines) : clean
@@ -568,7 +846,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         tsFmt.dateFormat = "HH:mm:ss"
         let tsStr = tsFmt.string(from: Date())
 
-        lock.lock()
+        refreshCachedTelemetryUnderComputeLock()
+
+        stateLock.lock()
         currentStatus = "STANDBY"
         activeReplyPartial = ""
         lastTranscript = effectiveQuery
@@ -578,12 +858,6 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         lastTtfaMs = ans.inferOutput.prefillMs
         lastTokPerSec = ans.inferOutput.decodeTokensPerSec
         followupDeadline = Date().addingTimeInterval(30.0)
-        if let info = try? brain.learn.info() {
-            syncedGen = max(syncedGen, info.currentGenerationId)
-            if hotSha256.isEmpty {
-                hotSha256 = info.hotCognitiveDigest
-            }
-        }
         let item = JarvisHistoryItem(
             tsLocal: tsStr,
             source: source,
@@ -598,7 +872,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         if history.count > 24 {
             history.removeLast(history.count - 24)
         }
-        lock.unlock()
+        stateLock.unlock()
 
         return JarvisTurnReport(
             query: effectiveQuery,
@@ -616,8 +890,12 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         )
     }
 
-    /// Transcribes 16 kHz mono Float32 PCM via `ChronosASRSession` if attached.
+    /// Transcribes 16 kHz mono Float32 PCM via `ChronosASRSession` if attached (serialized under `computeLock`).
     public func transcribePCM16k(_ samples: [Float], language: String? = nil) throws -> ChronosASROutput {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+
         guard let asrSession = brain.asr else {
             throw NSError(
                 domain: "ChronosJarvis.ASRUnavailable",
@@ -626,18 +904,22 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             )
         }
         let out = try asrSession.transcribe(pcmSamples: samples, sampleRateHz: 16000, language: language)
-        lock.lock()
+        stateLock.lock()
         lastAsrMs = out.elapsedMs
-        lock.unlock()
+        stateLock.unlock()
         return out
     }
 
-    /// Synthesizes 24 kHz mono Int16 PCM via `ChronosTTSSession` if attached.
+    /// Synthesizes 24 kHz mono Int16 PCM via `ChronosTTSSession` if attached (serialized under `computeLock`).
     public func synthesizePCM24kInt16(
         text: String,
         voice: String? = nil,
         onChunkInt16: ((Data) -> Bool)? = nil
     ) throws -> Data {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+
         guard let ttsSession = self.tts else {
             throw NSError(
                 domain: "ChronosJarvis.TTSUnavailable",
@@ -645,17 +927,17 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "TTS model not loaded. Pass --tts-model AtomGradient/Qwen3-Chronos-TTS-0.6B to enable voice synthesis."]
             )
         }
+        stateLock.lock()
         let voiceId = voice ?? self.speaker
-        lock.lock()
         currentStatus = "SPEAKING"
-        lock.unlock()
+        stateLock.unlock()
         defer {
-            lock.lock()
+            stateLock.lock()
             if currentStatus == "SPEAKING" {
                 currentStatus = "STANDBY"
             }
             speakerRmsNorm = 0.0
-            lock.unlock()
+            stateLock.unlock()
         }
 
         let out = try ttsSession.synthesize(
@@ -667,9 +949,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                     var sumSq: Double = 0.0
                     for v in f32Chunk { sumSq += Double(v * v) }
                     let rms = sqrt(sumSq / Double(f32Chunk.count))
-                    self.lock.lock()
+                    self.stateLock.lock()
                     self.speakerRmsNorm = min(1.0, rms)
-                    self.lock.unlock()
+                    self.stateLock.unlock()
                 }
                 if let cb = onChunkInt16 {
                     return cb(pcmData)
@@ -683,36 +965,210 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public static func float32ToInt16LEData(_ samples: [Float]) -> Data {
         var i16 = [Int16](repeating: 0, count: samples.count)
         for i in 0..<samples.count {
-            let clamped = max(-1.0, min(1.0, samples[i]))
+            let v = samples[i].isFinite ? samples[i] : 0.0
+            let clamped = max(-1.0, min(1.0, v))
             i16[i] = Int16((clamped * 32767.0).rounded())
         }
         return i16.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
-    /// Parses standard 16-bit PCM WAV bytes into mono Float32 samples in `[-1, 1]`.
-    public static func decodeWavInt16ToFloat32(_ wavData: Data) -> [Float] {
-        guard wavData.count > 44 else { return [] }
-        let payload = wavData.subdata(in: 44..<wavData.count)
-        let sampleCount = payload.count / 2
-        if sampleCount <= 0 { return [] }
+    /// Safely decodes raw little-endian IEEE-754 Float32 bytes into `[-1, 1]` samples without alignment assumptions.
+    public static func decodeRawFloat32LE(_ rawData: Data) -> [Float] {
+        guard rawData.count >= 4, rawData.count % 4 == 0 else { return [] }
+        let sampleCount = rawData.count / 4
         var out = [Float](repeating: 0.0, count: sampleCount)
-        payload.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+        rawData.withUnsafeBytes { rawBuf in
+            guard let bytes = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             for i in 0..<sampleCount {
-                let s = Int16(littleEndian: base[i])
-                out[i] = Float(s) / 32768.0
+                let off = i * 4
+                let bits = UInt32(bytes[off])
+                    | (UInt32(bytes[off + 1]) << 8)
+                    | (UInt32(bytes[off + 2]) << 16)
+                    | (UInt32(bytes[off + 3]) << 24)
+                let f = Float(bitPattern: bits)
+                out[i] = f.isFinite ? max(-1.0, min(1.0, f)) : 0.0
             }
         }
         return out
     }
 
-    public func statusJSONObject() -> [String: Any] {
-        lock.lock()
-        defer { lock.unlock() }
+    /// Chunk-aware RIFF/WAVE decoder supporting PCM 16/24/32-bit, IEEE Float32 (`formatTag == 3`),
+    /// `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`), `JUNK`/`FLLR`/`LIST` chunks, stereo-to-mono downmix,
+    /// and linear resampling to `16000 Hz`. Strictly rejects non-RIFF/WAVE payloads with `[]`.
+    public static func decodeWavToMono16kFloat32(_ wavData: Data) -> [Float] {
+        guard wavData.count >= 44 else { return [] }
+        return wavData.withUnsafeBytes { rawBuf -> [Float] in
+            guard let bytes = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+            let totalLen = wavData.count
 
-        let learnInfo = try? brain.learn.info()
-        let inferInfo = try? brain.infer.info()
-        let tel = try? brain.epistemicTelemetry()
+            func u16LE(_ off: Int) -> UInt16 {
+                UInt16(bytes[off]) | (UInt16(bytes[off + 1]) << 8)
+            }
+            func u32LE(_ off: Int) -> UInt32 {
+                UInt32(bytes[off])
+                    | (UInt32(bytes[off + 1]) << 8)
+                    | (UInt32(bytes[off + 2]) << 16)
+                    | (UInt32(bytes[off + 3]) << 24)
+            }
+            func fourCC(_ off: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+                (bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3])
+            }
+
+            // Validate "RIFF" (0x52,0x49,0x46,0x46) and "WAVE" (0x57,0x41,0x56,0x45)
+            guard fourCC(0) == (0x52, 0x49, 0x46, 0x46),
+                  fourCC(8) == (0x57, 0x41, 0x56, 0x45) else {
+                return []
+            }
+
+            var audioFormat: UInt16 = 0
+            var numChannels: Int = 0
+            var sampleRate: Int = 0
+            var bitsPerSample: Int = 0
+            var sawFmt = false
+            var dataOffset: Int = 0
+            var dataLength: Int = 0
+            var sawData = false
+
+            var cursor = 12
+            while cursor + 8 <= totalLen {
+                let tag = fourCC(cursor)
+                let chunkSize = Int(u32LE(cursor + 4))
+                let payloadStart = cursor + 8
+                guard chunkSize >= 0, payloadStart <= totalLen else { break }
+                let clampedEnd = min(totalLen, payloadStart + chunkSize)
+
+                if tag == (0x66, 0x6D, 0x74, 0x20) { // "fmt "
+                    guard clampedEnd - payloadStart >= 16 else { return [] }
+                    var fmtCode = u16LE(payloadStart)
+                    let ch = Int(u16LE(payloadStart + 2))
+                    let sr = Int(u32LE(payloadStart + 4))
+                    let bps = Int(u16LE(payloadStart + 14))
+                    if fmtCode == 0xFFFE, clampedEnd - payloadStart >= 40 {
+                        // WAVE_FORMAT_EXTENSIBLE SubFormat GUID starts at +24 (first 2 bytes = subformat tag)
+                        fmtCode = u16LE(payloadStart + 24)
+                    }
+                    audioFormat = fmtCode
+                    numChannels = ch
+                    sampleRate = sr
+                    bitsPerSample = bps
+                    sawFmt = true
+                } else if tag == (0x64, 0x61, 0x74, 0x61) { // "data"
+                    dataOffset = payloadStart
+                    dataLength = clampedEnd - payloadStart
+                    sawData = true
+                    break
+                }
+
+                let paddedSize = chunkSize + (chunkSize & 1)
+                if paddedSize < 0 || payloadStart > totalLen - paddedSize {
+                    break
+                }
+                cursor = payloadStart + paddedSize
+            }
+
+            guard sawFmt, sawData,
+                  (audioFormat == 1 || audioFormat == 3),
+                  (1...8).contains(numChannels),
+                  (4000...192000).contains(sampleRate),
+                  dataLength > 0 else {
+                return []
+            }
+
+            let bytesPerSample = bitsPerSample / 8
+            guard (audioFormat == 1 && (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32))
+                    || (audioFormat == 3 && bitsPerSample == 32),
+                  bytesPerSample > 0 else {
+                return []
+            }
+
+            let frameStride = bytesPerSample * numChannels
+            let frameCount = dataLength / frameStride
+            guard frameCount > 0 else { return [] }
+
+            var mono = [Float](repeating: 0.0, count: frameCount)
+            let invCh = 1.0 / Float(numChannels)
+            for f in 0..<frameCount {
+                var acc: Float = 0.0
+                let fBase = dataOffset + f * frameStride
+                for c in 0..<numChannels {
+                    let sOff = fBase + c * bytesPerSample
+                    let sample: Float
+                    if audioFormat == 1 && bitsPerSample == 16 {
+                        let s16 = Int16(bitPattern: u16LE(sOff))
+                        sample = Float(s16) / 32768.0
+                    } else if audioFormat == 1 && bitsPerSample == 24 {
+                        let b0 = Int32(bytes[sOff])
+                        let b1 = Int32(bytes[sOff + 1]) << 8
+                        let b2 = Int32(Int8(bitPattern: bytes[sOff + 2])) << 16
+                        sample = Float(b0 | b1 | b2) / 8388608.0
+                    } else if audioFormat == 1 && bitsPerSample == 32 {
+                        let s32 = Int32(bitPattern: u32LE(sOff))
+                        sample = Float(Double(s32) / 2147483648.0)
+                    } else {
+                        let flt = Float(bitPattern: u32LE(sOff))
+                        sample = flt.isFinite ? flt : 0.0
+                    }
+                    acc += sample
+                }
+                mono[f] = max(-1.0, min(1.0, acc * invCh))
+            }
+
+            if sampleRate == 16000 {
+                return mono
+            }
+            let outCount = Int((Double(frameCount) * 16000.0 / Double(sampleRate)).rounded())
+            guard outCount > 0 else { return [] }
+            if frameCount == 1 {
+                return [Float](repeating: mono[0], count: outCount)
+            }
+            var resampled = [Float](repeating: 0.0, count: outCount)
+            let ratio = Double(sampleRate) / 16000.0
+            let maxIdx = frameCount - 1
+            for i in 0..<outCount {
+                let srcPos = Double(i) * ratio
+                let idx0 = min(maxIdx, Int(srcPos))
+                let idx1 = min(maxIdx, idx0 + 1)
+                let frac = Float(srcPos - Double(idx0))
+                resampled[i] = mono[idx0] + (mono[idx1] - mono[idx0]) * frac
+            }
+            return resampled
+        }
+    }
+
+    /// Backwards-compatible alias forwarding to `decodeWavToMono16kFloat32`.
+    public static func decodeWavInt16ToFloat32(_ wavData: Data) -> [Float] {
+        decodeWavToMono16kFloat32(wavData)
+    }
+
+    public func healthJSONObject() -> [String: Any] {
+        stateLock.lock()
+        let st = currentStatus
+        let gen = syncedGen
+        stateLock.unlock()
+        return [
+            "ok": true,
+            "sdk": "ChronosKit",
+            "version": "0.6.16",
+            "status": st,
+            "synced_gen": gen,
+        ]
+    }
+
+    public func levelsJSONObject() -> [String: Any] {
+        stateLock.lock()
+        let mr = micRmsNorm
+        let sr = speakerRmsNorm
+        stateLock.unlock()
+        return [
+            "mic_rms": mr,
+            "speaker_rms": sr,
+        ]
+    }
+
+    public func statusJSONObject() -> [String: Any] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
         let remFollowup = max(0.0, followupDeadline.timeIntervalSinceNow)
         let hideText = (disclosureMode == "METRICS_ONLY") || privateSession
 
@@ -731,9 +1187,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
         let summaryLines = [
             "SDK: ChronosKit v0.6.16 (H/C ⊥ E_m, Capsule Format=3 Anti-Bleed)",
-            "LLM: \(config.modelIdOrPath) (\(inferInfo?.backendName ?? "metal") · \(inferInfo?.deviceName ?? "Apple Silicon"))",
-            "Memory: Gen #\(syncedGen) · Hot Slots=\(learnInfo?.activeSlotCount ?? 0)/\(learnInfo?.maxHotSlots ?? 32) · Cold Records=\(learnInfo?.coldRecordCount ?? 0)",
-            "Epistemic: .v9ek=\((tel?.hasV9ekFastKernel == true) ? "ON" : "OFF") · Tier-1=\(tel?.tier1FastKernelInvocations ?? 0) · Tier-2 VSP1=\(tel?.tier2LatentArbiterInvocations ?? 0) (gen_tok=\(tel?.tier2GeneratedTextTokens ?? 0))",
+            "LLM: \(config.modelIdOrPath) (\(cachedBackendName) · \(cachedDeviceName))",
+            "Memory: Gen #\(syncedGen) · Hot Slots=\(cachedActiveHotSlots)/\(cachedMaxHotSlots) · Cold Records=\(cachedColdRecordCount)",
+            "Epistemic: .v9ek=\(cachedHasV9ek ? "ON" : "OFF") · Tier-1=\(cachedTier1Calls) · Tier-2 VSP1=\(cachedTier2Calls) (gen_tok=\(cachedTier2GenTokens))",
         ]
 
         return [
@@ -761,15 +1217,15 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "speaker_rms": speakerRmsNorm,
             "bg_rms": bgRms,
             "synced_gen": syncedGen,
-            "active_hot_slots": learnInfo?.activeSlotCount ?? 0,
-            "cold_total": learnInfo?.coldRecordCount ?? 0,
+            "active_hot_slots": cachedActiveHotSlots,
+            "cold_total": cachedColdRecordCount,
             "hot_sha256": hotSha256,
-            "backend": inferInfo?.backendName ?? "metal",
+            "backend": cachedBackendName,
             "execution_mode": "ChronosKit-v0.6.16",
-            "node": inferInfo?.deviceName ?? "macOS Apple Silicon",
-            "asr_ready": brain.asr != nil,
-            "tts_ready": tts != nil,
-            "vlm_ready": brain.vlm != nil,
+            "node": cachedDeviceName,
+            "asr_ready": hasASR,
+            "tts_ready": hasTTS,
+            "vlm_ready": hasVLM,
             "active_tools": 0,
             "last_asr_ms": (lastAsrMs * 10.0).rounded() / 10.0,
             "last_ttfa_ms": (lastTtfaMs * 10.0).rounded() / 10.0,
@@ -786,23 +1242,23 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "active_turn_tts_underruns": 0,
             "office_summary": summaryLines.joined(separator: "\n"),
             "epistemic_telemetry": [
-                "has_v9ek_fast_kernel": tel?.hasV9ekFastKernel ?? false,
-                "tier1_fast_kernel_invocations": tel?.tier1FastKernelInvocations ?? 0,
-                "tier2_latent_arbiter_invocations": tel?.tier2LatentArbiterInvocations ?? 0,
-                "tier2_generated_text_tokens": tel?.tier2GeneratedTextTokens ?? 0,
-                "partial_span_supersede_edges": tel?.partialSpanSupersedeEdges ?? 0,
-                "hard_contradict_edges": tel?.hardContradictEdges ?? 0,
-                "external_untrusted_tier2_sync_triggers": tel?.externalUntrustedTier2SyncTriggers ?? 0,
-                "external_untrusted_overwrite_leaks": tel?.externalUntrustedOverwriteLeaks ?? 0,
-                "dual_hidden_call_count": brain.dualHiddenCallCount,
+                "has_v9ek_fast_kernel": cachedHasV9ek,
+                "tier1_fast_kernel_invocations": cachedTier1Calls,
+                "tier2_latent_arbiter_invocations": cachedTier2Calls,
+                "tier2_generated_text_tokens": cachedTier2GenTokens,
+                "partial_span_supersede_edges": cachedPartialSupersedeEdges,
+                "hard_contradict_edges": cachedHardContradictEdges,
+                "external_untrusted_tier2_sync_triggers": cachedUntrustedTier2Triggers,
+                "external_untrusted_overwrite_leaks": cachedUntrustedOverwriteLeaks,
+                "dual_hidden_call_count": cachedDualHiddenCalls,
             ],
             "history": histObjs,
         ]
     }
 
     public func applyConfigPatch(_ obj: [String: Any]) {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         if let m = obj["mic_muted"] as? Bool { micMuted = m }
         if let w = obj["require_wake_word"] as? Bool { requireWakeWord = w }
         if let p = obj["private_session"] as? Bool { privateSession = p }
@@ -816,15 +1272,15 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     }
 
     public func updateAudioMeter(_ obj: [String: Any]) -> [String: Any] {
-        lock.lock()
-        defer { lock.unlock() }
-        if let mr = (obj["mic_rms"] as? NSNumber)?.doubleValue {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let mr = (obj["mic_rms"] as? NSNumber)?.doubleValue, mr.isFinite {
             micRmsNorm = min(1.0, max(0.0, mr / 32768.0))
         }
-        if let sr = (obj["speaker_rms"] as? NSNumber)?.doubleValue {
+        if let sr = (obj["speaker_rms"] as? NSNumber)?.doubleValue, sr.isFinite {
             speakerRmsNorm = min(1.0, max(0.0, sr / 32768.0))
         }
-        if let bg = (obj["bg_rms"] as? NSNumber)?.doubleValue, bg >= 0.0 {
+        if let bg = (obj["bg_rms"] as? NSNumber)?.doubleValue, bg.isFinite, bg >= 0.0 {
             bgRms = bg
         }
         if let rec = obj["recording"] as? Bool {

@@ -22,9 +22,10 @@ swift test
 
 ### 2. 下载模型并运行持久记忆自检
 
-从 Hugging Face 下载模型（无需配置 `HF_TOKEN`），运行内置记忆自检（验证记忆写入、改口更新、外部不可信输入隔离以及重启后召回最新值）：
+从 Hugging Face 下载模型（无需配置 `HF_TOKEN`；中国大陆网络环境可先执行 `export CHRONOS_MODEL_MIRROR=modelscope` 切换至[魔搭 ModelScope 镜像](https://modelscope.cn/organization/AtomGradIent)），运行内置记忆自检（验证记忆写入、改口更新、外部不可信输入隔离以及重启后召回最新值）：
 
 ```bash
+# 中国大陆可选：export CHRONOS_MODEL_MIRROR=modelscope
 python3 scripts/fetch_models.py \
   --model AtomGradient/Qwen3.5-Chronos-0.8B-4bit \
   --cache-dir "$PWD/.models"

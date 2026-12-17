@@ -22,7 +22,7 @@ swift test
 
 ### 2. Download a Model and Verify Persistent Memory
 
-Download a small Chronos model from Hugging Face (no `HF_TOKEN` needed) and run the built-in memory check. It verifies storing a fact, updating it when corrected, blocking untrusted external text from overwriting user memory, and recalling the latest value after a fresh restart:
+Download a small Chronos model from Hugging Face (no `HF_TOKEN` needed; Mainland China users can set `export CHRONOS_MODEL_MIRROR=modelscope` to pull from [ModelScope](https://modelscope.cn/organization/AtomGradIent)) and run the built-in memory check. It verifies storing a fact, updating it when corrected, blocking untrusted external text from overwriting user memory, and recalling the latest value after a fresh restart:
 
 ```bash
 python3 scripts/fetch_models.py \

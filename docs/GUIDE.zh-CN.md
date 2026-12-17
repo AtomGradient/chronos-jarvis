@@ -5,6 +5,8 @@
 本文档介绍 [`chronos-jarvis`](../README.zh-CN.md) 的命令行读写、跨模型家族记忆读取、语音与视觉多模态配置、Python / C++ 接入示例以及目录结构。
 
 > 单台 Mac 上请保持单进程串行运行 Metal 大模型，避免多个模型进程同时争抢 GPU 显存。
+>
+> **中国大陆模型镜像（魔搭 ModelScope）**：运行 `scripts/fetch_models.py` 或 `python/jarvis_py_agent.py` 前执行 `export CHRONOS_MODEL_MIRROR=modelscope`，即可从[魔搭 ModelScope 组织空间](https://modelscope.cn/organization/AtomGradIent)下载模型（亦支持通过 `CHRONOS_MODEL_BASE_URL` 指定自定义源）。
 
 ## 命令行单步记忆读写与交互式 REPL
 

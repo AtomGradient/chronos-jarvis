@@ -5,6 +5,8 @@ English | [简体中文](GUIDE.zh-CN.md)
 This guide covers CLI usage, cross-model memory persistence, speech and vision options, Python/C++ SDK equivalents, and repository structure for [`chronos-jarvis`](../README.md).
 
 > Run only one Metal model process at a time on a single Mac so concurrent processes do not contend for GPU memory.
+>
+> **Mainland China mirror**: Set `export CHRONOS_MODEL_MIRROR=modelscope` before running `scripts/fetch_models.py` or `python/jarvis_py_agent.py` to pull models from [ModelScope](https://modelscope.cn/organization/AtomGradIent) (custom endpoints are also supported via `CHRONOS_MODEL_BASE_URL`).
 
 ## Command-Line Memory and Interactive REPL
 

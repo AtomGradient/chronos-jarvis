@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 AtomGradient. All rights reserved.
+"""Anonymous Hugging Face model fetch helper with optional local shard hard-linking (`os.link`).
+
+Downloads `manifest.json`, config/tokenizer files, `.v9rk`, and shared `.v9ek` anonymously
+from public endpoints (`https://huggingface.co/AtomGradient/<slug>/resolve/main/...` and
+`https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16/...`) while verifying
+every file's SHA-256 against `manifest.json`. If `--reuse-weights-from <local-cache-dir>` is
+supplied and already holds a `.safetensors` file matching the remote manifest's SHA-256,
+it creates an `os.link` hard-link (zero bandwidth waste, zero file duplication).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import urllib.request
+
+HF_BASE = "https://huggingface.co/AtomGradient"
+V9EK_URL = "https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16/chronos_epistemic_fast_kernel.v9ek"
+V9EK_FILENAME = "chronos_epistemic_fast_kernel.v9ek"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_url(url: str, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    req = urllib.request.Request(url, headers={"User-Agent": "chronos-jarvis-fetcher/0.6.16"})
+    with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+    os.replace(tmp, dst)
+
+
+def find_local_matching_shard(
+    roots: list[Path],
+    slug: str,
+    rel_name: str,
+    expected_sha256: str,
+    expected_bytes: int | None,
+    dst_parent_dev: int,
+) -> Path | None:
+    filename = Path(rel_name).name
+    fast_candidates: list[Path] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        fast_candidates.extend(
+            [
+                root / slug / rel_name,
+                root / slug / filename,
+                root / "blobs" / expected_sha256,
+            ]
+        )
+
+    checked: set[Path] = set()
+
+    def _verify(cand: Path) -> Path | None:
+        try:
+            real = cand.resolve(strict=True)
+        except OSError:
+            return None
+        if real in checked or not real.is_file():
+            return None
+        checked.add(real)
+        try:
+            st = real.stat()
+        except OSError:
+            return None
+        if st.st_dev != dst_parent_dev:
+            return None
+        if expected_bytes is not None and expected_bytes > 0 and st.st_size != expected_bytes:
+            return None
+        if sha256_file(real) == expected_sha256:
+            return real
+        return None
+
+    for fc in fast_candidates:
+        hit = _verify(fc)
+        if hit is not None:
+            return hit
+
+    for root in roots:
+        if not root.exists():
+            continue
+        # Avoid full recursive scan over massive Hugging Face hub root if blobs/<sha> already missed
+        if (root / "blobs").is_dir() and root.name == "hub":
+            continue
+        for cand in root.rglob(filename):
+            hit = _verify(cand)
+            if hit is not None:
+                return hit
+    return None
+
+
+def fetch_model(slug_or_id: str, cache_root: Path, weight_donor_roots: list[Path]) -> None:
+    slug = slug_or_id.split("/")[-1]
+    dest_dir = cache_root / slug
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst_dev = dest_dir.stat().st_dev
+
+    mf_url = f"{HF_BASE}/{slug}/resolve/main/manifest.json"
+    mf_dst = dest_dir / "manifest.json"
+    print(f"[fetch] Anonymous GET {mf_url}")
+    download_url(mf_url, mf_dst)
+    manifest = json.loads(mf_dst.read_text(encoding="utf-8"))
+
+    files = manifest.get("files", [])
+    items: list[tuple[str, str, int | None]] = []
+    if isinstance(files, list):
+        for entry in files:
+            name = entry.get("name") or entry.get("path") or entry.get("filename")
+            sha = (entry.get("sha256") or "").strip().lower()
+            raw_bytes = entry.get("bytes") if isinstance(entry.get("bytes"), int) else None
+            if name and sha:
+                items.append((str(name), sha, raw_bytes))
+    elif isinstance(files, dict):
+        for name, meta in files.items():
+            sha = (meta.get("sha256") if isinstance(meta, dict) else str(meta)).strip().lower()
+            raw_bytes = (meta.get("bytes") if isinstance(meta, dict) and isinstance(meta.get("bytes"), int) else None)
+            if name and sha:
+                items.append((str(name), sha, raw_bytes))
+
+    if not items:
+        raise RuntimeError(f"No verifiable files found in {mf_url}")
+
+    for rel_name, expected_sha, expected_bytes in items:
+        target = dest_dir / rel_name
+        if target.is_file() and not target.is_symlink() and sha256_file(target) == expected_sha:
+            print(f"  [hit]  {rel_name} (SHA-256 verified)")
+            continue
+
+        is_large_weight = rel_name.endswith(".safetensors") or rel_name.endswith(".bin")
+        donor = (
+            find_local_matching_shard(
+                weight_donor_roots,
+                slug,
+                rel_name,
+                expected_sha,
+                expected_bytes,
+                dst_dev,
+            )
+            if is_large_weight
+            else None
+        )
+        if donor is not None and donor != target.resolve(strict=False):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.link(donor, target)
+            assert sha256_file(target) == expected_sha
+            print(f"  [link] {rel_name} <- os.link verified ({expected_sha[:12]}...)")
+        else:
+            f_url = f"{HF_BASE}/{slug}/resolve/main/{rel_name}"
+            print(f"  [pull] {rel_name} <- {f_url}")
+            download_url(f_url, target)
+            actual = sha256_file(target)
+            if actual != expected_sha:
+                target.unlink(missing_ok=True)
+                raise RuntimeError(f"SHA-256 mismatch on {rel_name}: expected {expected_sha}, got {actual}")
+
+    v9ek_dst = cache_root / V9EK_FILENAME
+    if not v9ek_dst.is_file():
+        print(f"[fetch] Anonymous GET {V9EK_URL}")
+        download_url(V9EK_URL, v9ek_dst)
+    print(f"[ready] {slug} staged at {dest_dir} (v9ek={v9ek_dst.stat().st_size} B)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Anonymous Chronos v0.6.16 model fetcher")
+    ap.add_argument("--model", action="append", required=True, help="Model ID or slug (repeatable)")
+    ap.add_argument("--cache-dir", default=str(Path.home() / ".cache" / "chronos" / "models"))
+    ap.add_argument("--reuse-weights-from", action="append", default=[], help="Optional local cache directory to hard-link verified .safetensors shards from")
+    ap.add_argument("--no-local-cache", action="store_true", help="Disable automatic ~/.cache weight shard hard-link reuse")
+    args = ap.parse_args()
+
+    cache_root = Path(args.cache_dir).expanduser().resolve()
+    donors = [Path(p).expanduser().resolve() for p in args.reuse_weights_from]
+    if not args.no_local_cache:
+        for std_cache in (
+            Path.home() / ".cache" / "chronos" / "models",
+            Path.home() / ".cache" / "huggingface" / "hub",
+        ):
+            resolved_std = std_cache.expanduser().resolve()
+            if resolved_std != cache_root and resolved_std not in donors:
+                donors.append(resolved_std)
+    for m in args.model:
+        fetch_model(m, cache_root, donors)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

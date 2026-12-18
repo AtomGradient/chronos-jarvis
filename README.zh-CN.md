@@ -8,10 +8,10 @@
 
 以下为 Apple M 系列芯片本地 Metal 运行 `Jarvis`（`0.6.17`）的高清实拍界面：
 
-| 全双工语音交互与空间问答面板 | 跨轮次持久记忆更正与准确召回 |
-| :---: | :---: |
-| ![全双工语音与空间问答面板](assets/screenshots/01-macos-duplex-voice-hud.png) | ![跨轮次持久记忆更正与召回](assets/screenshots/02-persistent-memory-revision.png) |
-| 本地 Metal 语言、语音识别与语音合成一体化运行，配合硬件回声消除打断，以 49.9 tok/s 回答空间记忆问题。 | 先写入会议室与投屏码，随后在对话中改口更新并拦截外部不可信输入，下一轮准确召回最新状态。 |
+| 菜单栏原生悬浮小窗口（`⌃⌥Space`） | 全双工语音交互与空间问答面板 | 跨轮次持久记忆更正与准确召回 |
+| :---: | :---: | :---: |
+| ![菜单栏原生悬浮小窗口](assets/screenshots/03-macos-menubar-mini-window.png) | ![全双工语音与空间问答面板](assets/screenshots/01-macos-duplex-voice-hud.png) | ![跨轮次持久记忆更正与召回](assets/screenshots/02-persistent-memory-revision.png) |
+| 轻量菜单栏常驻小窗口（`⌃⌥Space` 随呼随用），集成语音光球、即时本地问答、唤醒词与私密会话开关。 | 本地 Metal 语言、语音识别与语音合成一体化运行，配合硬件回声消除打断，以 49.9 tok/s 回答空间记忆问题。 | 先写入会议室与投屏码，随后在对话中改口更新并拦截外部不可信输入，下一轮准确召回最新状态。 |
 
 ## 环境要求
 

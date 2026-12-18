@@ -8,10 +8,10 @@ A local macOS assistant built on [Chronos SDK 0.6.17](https://github.com/AtomGra
 
 Real macOS runtime captures (`0.6.17` running locally on Apple M-series Metal):
 
-| Duplex Voice & Spatial Q&A HUD | Persistent Memory Revision Across Turns |
-| :---: | :---: |
-| ![Duplex voice and spatial Q&A HUD](assets/screenshots/01-macos-duplex-voice-hud.png) | ![Persistent memory revision across turns](assets/screenshots/02-persistent-memory-revision.png) |
-| Local Metal language, speech, and echo-cancelled voice console answering grounded spatial questions at 49.9 tok/s. | Storing a room and code, revising both in a later turn, blocking untrusted edits, and recalling the updated values. |
+| Native Menu-Bar Mini-Window (`⌃⌥Space`) | Duplex Voice & Spatial Q&A HUD | Persistent Memory Revision Across Turns |
+| :---: | :---: | :---: |
+| ![Native macOS menu-bar mini-window](assets/screenshots/03-macos-menubar-mini-window.png) | ![Duplex voice and spatial Q&A HUD](assets/screenshots/01-macos-duplex-voice-hud.png) | ![Persistent memory revision across turns](assets/screenshots/02-persistent-memory-revision.png) |
+| Compact floating menu-bar companion (`⌃⌥Space` push-to-talk) with live voice orb, instant local Q&A, and privacy controls. | Local Metal language, speech, and echo-cancelled voice console answering grounded spatial questions at 49.9 tok/s. | Storing a room and code, revising both in a later turn, blocking untrusted edits, and recalling the updated values. |
 
 ## Requirements
 

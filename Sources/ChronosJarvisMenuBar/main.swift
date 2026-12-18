@@ -129,6 +129,8 @@ final class JarvisCompanionPanel: NSPanel {
 final class SonicOrbView: NSView {
     private let glowLayer = CAShapeLayer()
     private let coreLayer = CAShapeLayer()
+    private var currentColor: NSColor = V9Palette.cyan
+    private var currentScale: CGFloat = 1.0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -142,6 +144,8 @@ final class SonicOrbView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(color: NSColor, scale: CGFloat) {
+        currentColor = color
+        currentScale = scale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let cx = bounds.midX, cy = bounds.midY
@@ -151,6 +155,18 @@ final class SonicOrbView: NSView {
         glowLayer.fillColor = color.withAlphaComponent(0.24).cgColor
         coreLayer.fillColor = color.withAlphaComponent(0.95).cgColor
         CATransaction.commit()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let cx = bounds.midX, cy = bounds.midY
+        let rCore = 13.0 * currentScale, rGlow = rCore + 6.0
+        ctx.setFillColor(currentColor.withAlphaComponent(0.26).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - rGlow, y: cy - rGlow, width: rGlow * 2, height: rGlow * 2))
+        ctx.setFillColor(currentColor.withAlphaComponent(0.95).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - rCore, y: cy - rCore, width: rCore * 2, height: rCore * 2))
     }
 }
 
@@ -622,7 +638,15 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return args
     }
 
+    private let captureSnapshotPath: String?
+
     override init() {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--capture-mini-panel-png"), idx + 1 < args.count {
+            self.captureSnapshotPath = args[idx + 1]
+        } else {
+            self.captureSnapshotPath = nil
+        }
         let env = ProcessInfo.processInfo.environment
         let info = Bundle.main.infoDictionary ?? [:]
         let home = NSHomeDirectory()
@@ -708,6 +732,22 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         pttRecorder.onHoldHeartbeat = { [weak self] in
             guard let self = self, self.hotKeyPttEngaged, self.activePttSeq > 0 else { return }
             self.postJSON(path: "/api/audio_meter", body: ["owner": self.pttOwnerID, "session_seq": self.activePttSeq, "ptt_hold": true, "recording": true])
+        }
+
+        if let snapPath = captureSnapshotPath {
+            panel.appearance = NSAppearance(named: .darkAqua)
+            vc.isPinned = true
+            vc.pinBtn.image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "固定面板")
+            vc.pinBtn.contentTintColor = V9Palette.cyan
+            showPanel(mode: .panelL1b, focusInput: false)
+            pollBrainStatus()
+            statusTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.pollBrainStatus() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self = self else { exit(1) }
+                let ok = self.exportMiniPanelSnapshotPNG(to: snapPath)
+                exit(ok ? 0 : 2)
+            }
+            return
         }
 
         registerCarbonGlobalHotKey()
@@ -932,6 +972,83 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         lastIconSym = sym; lastIconUpd = now
         if let img = NSImage(systemSymbolName: sym, accessibilityDescription: agentName) {
             img.isTemplate = true; btn.image = img; btn.title = ""
+        }
+    }
+
+    func exportMiniPanelSnapshotPNG(to outputPath: String) -> Bool {
+        guard let contentView = panel.contentView else { return false }
+        panel.appearance = NSAppearance(named: .darkAqua)
+        contentView.appearance = NSAppearance(named: .darkAqua)
+        stepAnimationFrame()
+        contentView.layoutSubtreeIfNeeded()
+        let panelSize = contentView.bounds.size
+        guard panelSize.width > 0, panelSize.height > 0 else { return false }
+
+        let scale: CGFloat = 2.0
+        let pad: CGFloat = 24.0
+        let totalW = Int((panelSize.width + pad * 2.0) * scale)
+        let totalH = Int((panelSize.height + pad * 2.0) * scale)
+        let panelPxW = Int(panelSize.width * scale)
+        let panelPxH = Int(panelSize.height * scale)
+
+        guard let panelRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: panelPxW,
+            pixelsHigh: panelPxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return false }
+        panelRep.size = panelSize
+        contentView.cacheDisplay(in: contentView.bounds, to: panelRep)
+
+        guard let outRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: totalW,
+            pixelsHigh: totalH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return false }
+        outRep.size = NSSize(width: panelSize.width + pad * 2.0, height: panelSize.height + pad * 2.0)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: outRep)
+        let canvasRect = NSRect(x: 0, y: 0, width: outRep.size.width, height: outRep.size.height)
+        NSColor(srgbRed: 0x0B / 255.0, green: 0x0F / 255.0, blue: 0x19 / 255.0, alpha: 1.0).setFill()
+        canvasRect.fill()
+
+        let cardRect = NSRect(x: pad, y: pad, width: panelSize.width, height: panelSize.height)
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 12.0, yRadius: 12.0)
+        NSColor(srgbRed: 0x15 / 255.0, green: 0x1B / 255.0, blue: 0x28 / 255.0, alpha: 1.0).setFill()
+        cardPath.fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        cardPath.addClip()
+        let panelImg = NSImage(size: panelSize)
+        panelImg.addRepresentation(panelRep)
+        panelImg.draw(in: cardRect, from: NSRect(origin: .zero, size: panelSize), operation: .sourceOver, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor(srgbRed: 0x2D / 255.0, green: 0x3A / 255.0, blue: 0x52 / 255.0, alpha: 0.9).setStroke()
+        cardPath.lineWidth = 1.0
+        cardPath.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let pngData = outRep.representation(using: .png, properties: [:]) else { return false }
+        do {
+            try pngData.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 

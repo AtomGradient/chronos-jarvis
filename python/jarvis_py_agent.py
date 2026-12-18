@@ -310,7 +310,7 @@ class JarvisPyEngine:
             enable_split_prefill=True,
         )
         # Re-anchor primary LLM `.v9rk` (`modality_kind=0`) after sensory bridges (`modality_kind=1..2`)
-        # so `modal_bridges[1..2]` stay registered while `0x100 VSP1` soft-prefix & P2 kernel remain active.
+        # so `modal_bridges[1..2]` stay registered while Continuous Memory Engine soft-prefix & Deep Conflict Check remain active.
         if (vlm_sess is not None or asr_sess is not None) and v9rk is not None and hasattr(self.brain._memory, "load_v9rk_bridge"):
             self.brain._memory.load_v9rk_bridge(v9rk)
 
@@ -553,10 +553,10 @@ class JarvisPyEngine:
             backend = str(i_info.get("backend_name", "metal"))
             device = str(i_info.get("device_name", "Apple Silicon"))
             summary_lines = [
-                f"SDK: PyPI chronos-learn=={chronos_learn.__version__} + chronos-infer=={chronos_infer.__version__} (H/C ⊥ E_m)",
+                f"SDK: PyPI chronos-learn=={chronos_learn.__version__} + chronos-infer=={chronos_infer.__version__} (On-Device Encrypted Memory)",
                 f"LLM: {self.model_spec} ({backend} · {device})",
-                f"Memory: Gen #{self.synced_gen} · Hot Slots={hot_slots}/{max_slots} · Cold Records={cold_cnt}",
-                f"Epistemic: .v9ek={'ON' if tel.get('has_v9ek_fast_kernel') else 'OFF'} · Tier-1={tel.get('tier1_fast_kernel_invocations', 0)} · Tier-2 VSP1={tel.get('tier2_latent_arbiter_invocations', 0)} (gen_tok={tel.get('tier2_generated_text_tokens', 0)})",
+                f"Memory: Gen #{self.synced_gen} · Active={hot_slots}/{max_slots} · Stored={cold_cnt}",
+                f"Checks: Continuous Memory Engine={tel.get('tier1_fast_kernel_invocations', 0)} · Deep Conflict Check={tel.get('tier2_latent_arbiter_invocations', 0)} (gen_tok={tel.get('tier2_generated_text_tokens', 0)})",
             ]
             return {
                 "ok": True,
@@ -621,12 +621,12 @@ def run_demo_memory(args: argparse.Namespace) -> int:
     assert chronos_infer.__version__ == "0.6.17", f"Expected chronos-infer 0.6.17, got {chronos_infer.__version__}"
 
     print("========================================================================")
-    print(" Chronos Jarvis Python v0.6.17 — Sovereign Memory, VSP1 & Restart Demo")
+    print(" Chronos Jarvis Python v0.6.17 — On-Device Encrypted Memory, Revision & Restart Demo")
     print("========================================================================")
     print(f" [SDK] chronos-learn=={chronos_learn.__version__}  chronos-infer=={chronos_infer.__version__}")
     print(f" [Model #1] {args.model}")
     if args.second_model:
-        print(f" [Model #2] {args.second_model} (Cross-Family H/C ⊥ E_m Reload)")
+        print(f" [Model #2] {args.second_model} (Cross-Model On-Device Encrypted Memory Reload)")
     print(f" [StateDir] {args.state_dir}")
 
     eng1 = JarvisPyEngine(
@@ -656,11 +656,11 @@ def run_demo_memory(args: argparse.Namespace) -> int:
         tel2 = r2["epistemic_telemetry"]
         print(
             f" [Act 2] Revised port to 8822 -> Gen #{r2['synced_gen']}, "
-            f"tier1={tel2['tier1_fast_kernel_invocations']}, "
-            f"tier2_vsp1={tel2['tier2_latent_arbiter_invocations']}, "
-            f"tier2_gen_tokens={tel2['tier2_generated_text_tokens']}"
+            f"continuous_checks={tel2['tier1_fast_kernel_invocations']}, "
+            f"deep_conflict_checks={tel2['tier2_latent_arbiter_invocations']}, "
+            f"deep_check_gen_tokens={tel2['tier2_generated_text_tokens']}"
         )
-        assert int(tel2["tier2_generated_text_tokens"]) == 0, "Tier-2 arbiter must generate 0 text tokens!"
+        assert int(tel2["tier2_generated_text_tokens"]) == 0, "Deep Conflict Check must generate 0 text tokens!"
 
         r3 = eng1.remember(
             "Project Helios staging server SSH port is 9999.",
@@ -671,7 +671,7 @@ def run_demo_memory(args: argparse.Namespace) -> int:
         tel3 = r3["epistemic_telemetry"]
         print(
             f" [Act 3] EXTERNAL_UNTRUSTED poison (9999) quarantined -> "
-            f"untrusted_tier2={tel3['external_untrusted_tier2_sync_triggers']}, "
+            f"untrusted_deep_checks={tel3['external_untrusted_tier2_sync_triggers']}, "
             f"overwrite_leaks={tel3['external_untrusted_overwrite_leaks']}"
         )
         assert int(tel3["external_untrusted_tier2_sync_triggers"]) == 0
@@ -694,8 +694,8 @@ def run_demo_memory(args: argparse.Namespace) -> int:
         assert "9999" not in ans["answer"] and "9999" not in ans["capsule"], "EXTERNAL_UNTRUSTED value leaked!"
 
         ood = eng2.ask("What planet is known as the Red Planet?", max_new_tokens=48)
-        print(f" [Act 4b] Unrelated Query (ZERO_GATE): {ood['answer']} (slots={ood['routed_slot_count']}, zero_gate={ood['zero_gate_active']})")
-        assert ood["routed_slot_count"] == 0 and ood["zero_gate_active"], f"Expected ZERO_GATE on OOD query, got {ood}"
+        print(f" [Act 4b] Unrelated Query (No personal memory used (Privacy Protected)): {ood['answer']} (slots={ood['routed_slot_count']}, privacy_protected={ood['zero_gate_active']})")
+        assert ood["routed_slot_count"] == 0 and ood["zero_gate_active"], f"Expected No personal memory used (Privacy Protected) on OOD query, got {ood}"
     finally:
         eng2.close()
 
@@ -966,11 +966,11 @@ def run_http_daemon(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Chronos Jarvis Python Agent (PyPI v0.6.17)")
     parser.add_argument("--daemon", action="store_true", help="Run local HTTP daemon on 127.0.0.1")
-    parser.add_argument("--demo-memory", action="store_true", help="Run end-to-end Metal memory + VSP1 revision + restart verification")
-    parser.add_argument("--remember-image", default=None, help="Ingest a visual observation via --vlm-model into LOCAL_FOV memory")
-    parser.add_argument("--spatial-locus", default=None, help="Optional spatial locus tag for --remember-image")
+    parser.add_argument("--demo-memory", action="store_true", help="Run end-to-end Metal On-Device Encrypted Memory + Deep Conflict Check + restart verification")
+    parser.add_argument("--remember-image", default=None, help="Ingest a visual observation via --vlm-model into Current View memory")
+    parser.add_argument("--spatial-locus", default=None, help="Optional Location Zone tag for --remember-image")
     parser.add_argument("--model", default="AtomGradient/Qwen3.5-Chronos-0.8B-4bit", help="Primary LLM ID or local path")
-    parser.add_argument("--second-model", default=None, help="Optional second model (e.g. AtomGradient/Gemma-4-Chronos-E2B-4bit) for cross-family reload")
+    parser.add_argument("--second-model", default=None, help="Optional second model (e.g. AtomGradient/Gemma-4-Chronos-E2B-4bit) for cross-model reload")
     parser.add_argument("--vlm-model", default=None)
     parser.add_argument("--asr-model", default=None)
     parser.add_argument("--tts-model", default=None)

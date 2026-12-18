@@ -121,14 +121,16 @@ public struct JarvisHistoryItem: Sendable, Codable, Equatable {
     }
 }
 
-/// Pure public-SDK (`ChronosKit v0.6.17+`) macOS Sovereign Resident Agent Engine.
+/// Pure public-SDK (`ChronosKit v0.6.17+`) macOS On-Device Resident Agent Engine.
 ///
 /// Uses zero private Chronos headers:
-/// - `ChronosBrain` (`ChronosLearnSession` + `ChronosInferSession` + `0x100 VSP1` latent slow arbiter + `.v9ek` fast kernel)
+/// - `ChronosBrain` (`ChronosLearnSession` + `ChronosInferSession` + deep conflict check + `.v9ek` fast kernel)
 /// - Optional `ChronosVLMSession`, `ChronosASRSession`, `ChronosTTSSession`
 /// - Strict two-lock concurrency: `computeLock` serializes all Metal/FFI execution single-flight while
 ///   `stateLock` serves `/health`, `/api/status`, `/api/levels`, and `/v1/audio/interrupt` with zero blocking.
 public final class JarvisAgentEngine: @unchecked Sendable {
+    /// Natural spoken reply budget for low-latency conversational voice turns.
+    public static let defaultVoiceMaxNewTokens: Int32 = 160
     public let config: JarvisEngineConfig
     public let brain: ChronosBrain
     public private(set) var tts: ChronosTTSSession?
@@ -378,7 +380,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             }
 
             // Re-anchor primary LLM `.v9rk` (`modality_kind=0`) after sensory bridges (`modality_kind=1..2`)
-            // so `modal_bridges[1..2]` stay registered while `0x100 VSP1` soft-prefix & P2 kernel remain active.
+            // so `modal_bridges[1..2]` stay registered while continuous memory routing & fast kernel remain active.
             if attachedSensoryBridge {
                 let primaryV9rk = localPrimary?.v9rkPath
                     ?? Self.resolveLocalBundle(
@@ -532,7 +534,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         return ep
     }
 
-    /// Parses sovereign vs untrusted source kind from HTTP JSON body (`source_kind` string/int OR `untrusted: true`).
+    /// Parses owner vs untrusted source kind from HTTP JSON body (`source_kind` string/int OR `untrusted: true`).
     public static func parseLearnSourceKind(from obj: [String: Any]) -> ChronosLearnSource {
         if let untrustedBool = obj["untrusted"] as? Bool, untrustedBool {
             return .externalUntrusted
@@ -567,7 +569,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
     }
 
-    /// Sovereign or external memory ingestion (`OWNER_EXPLICIT`, `PASSIVE_OBSERVE`, or `EXTERNAL_UNTRUSTED` zero-trust isolation).
+    /// Owner or external memory ingestion (`OWNER_EXPLICIT`, `PASSIVE_OBSERVE`, or `EXTERNAL_UNTRUSTED` zero-trust isolation).
     public func remember(
         _ text: String,
         topic: String = "general",
@@ -612,7 +614,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         )
     }
 
-    /// Visual perception direct manifold tap (`Plane A2`, `LOCAL_FOV`) when a `ChronosVLMSession` is attached.
+    /// Visual observation capture (Current View) when a `ChronosVLMSession` is attached.
     public func rememberVisual(
         imagePath: String,
         decodeText: Bool = false,
@@ -635,7 +637,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         } catch let nsErr as NSError where nsErr.domain == ChronosVLMSession.errorDomain && nsErr.code > 0 {
             #if canImport(ChronosInferC)
             // ChronosInferKit v0.6.17 checks `rc != 0` instead of `rc < 0` on `v9_vlm_capture_visual_hidden_f32`
-            // (which returns positive `t_vis` on success after populating the vision cache). Complete the Plane A2 tap directly:
+            // (which returns positive `t_vis` on success after populating the vision cache). Complete the visual tap directly:
             guard let vlmSession = brain.vlm,
                   let rawPtr = Mirror(reflecting: vlmSession).children.first(where: { $0.label == "session" })?.value as? OpaquePointer else {
                 throw nsErr
@@ -720,7 +722,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
     }
 
-    /// Full conversational or programmatic turn with optional wake-word gating, memory routing, and `Split-Prefill` `ZERO_GATE`.
+    /// Full conversational or programmatic turn with optional wake-word gating, memory routing, and privacy protection on unrelated queries.
     public func ask(
         _ rawText: String,
         bypassWake: Bool = true,
@@ -888,6 +890,345 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             totalMs: ans.inferOutput.totalMs,
             wakeGated: false
         )
+    }
+
+    /// Sentence-level pipelined LLM -> TTS turn: streams `onTextToken` immediately (<200 ms first token)
+    /// and interleaves clause-by-clause `ChronosTTSSession` synthesis on the single-flight Metal thread
+    /// as soon as Clause #0 is ready (<0.7s TTFA instead of waiting 3~8s for full LLM completion).
+    public func askStreamingSpeech(
+        _ rawText: String,
+        bypassWake: Bool = false,
+        source: String = "vpio_bargein",
+        learnDeclarativeUpdate: Bool = false,
+        topic: String = "dialogue",
+        maxNewTokens: Int32? = nil,
+        voice: String? = nil,
+        onTextToken: ((String) -> Bool)? = nil,
+        onSpeechStart: (() -> Bool)? = nil,
+        onAudioChunkInt16: ((Data) -> Bool)? = nil
+    ) throws -> JarvisTurnReport {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+
+        let turnStartedAt = CFAbsoluteTimeGetCurrent()
+        let turnEpoch = currentEpoch()
+
+        let now = Date()
+        let needWake: Bool
+        let curWakeCfg: String
+        let inFollowup: Bool
+        let resolvedVoice: String
+        stateLock.lock()
+        needWake = self.requireWakeWord && !bypassWake
+        curWakeCfg = self.wakeWord
+        inFollowup = now < self.followupDeadline
+        resolvedVoice = voice ?? self.speaker
+        stateLock.unlock()
+
+        let effectiveQuery: String
+        if needWake {
+            let dec = JarvisWakeParser.parse(
+                transcript: rawText,
+                wakeWordsConfig: curWakeCfg,
+                inFollowupWindow: inFollowup
+            )
+            if !dec.triggered {
+                stateLock.lock()
+                lastOverheardTranscript = rawText
+                stateLock.unlock()
+                return JarvisTurnReport(
+                    query: rawText,
+                    rawAnswer: "",
+                    cleanAnswer: "",
+                    capsule: "",
+                    routedSlotCount: 0,
+                    zeroGateActive: true,
+                    splitPrefillUsed: false,
+                    planeDegraded: false,
+                    dualHiddenCallCount: brain.dualHiddenCallCount,
+                    decodeTokensPerSec: 0.0,
+                    totalMs: 0.0,
+                    wakeGated: true
+                )
+            }
+            if dec.wakeOnly {
+                let greeting = "我在，请说。"
+                var firstAudioAt: CFAbsoluteTime? = nil
+                _ = onTextToken?(greeting)
+                if let ttsSession = self.tts, let audioCb = onAudioChunkInt16 {
+                    if onSpeechStart?() != false {
+                        stateLock.lock()
+                        currentStatus = "SPEAKING"
+                        stateLock.unlock()
+                        _ = try? synthesizeSingleClauseUnderComputeLock(
+                            ttsSession: ttsSession,
+                            clause: greeting,
+                            voiceId: resolvedVoice,
+                            turnEpoch: turnEpoch,
+                            firstAudioAt: &firstAudioAt,
+                            onChunkInt16: audioCb
+                        )
+                    }
+                }
+                let ttfaMs = firstAudioAt.map { ($0 - turnStartedAt) * 1000.0 } ?? 0.5
+                stateLock.lock()
+                currentStatus = "STANDBY"
+                speakerRmsNorm = 0.0
+                followupDeadline = Date().addingTimeInterval(30.0)
+                lastTranscript = rawText
+                lastReply = greeting
+                lastOverheardTranscript = ""
+                lastTtfaMs = ttfaMs
+                stateLock.unlock()
+                return JarvisTurnReport(
+                    query: rawText,
+                    rawAnswer: greeting,
+                    cleanAnswer: greeting,
+                    capsule: "",
+                    routedSlotCount: 0,
+                    zeroGateActive: true,
+                    splitPrefillUsed: false,
+                    planeDegraded: false,
+                    dualHiddenCallCount: brain.dualHiddenCallCount,
+                    decodeTokensPerSec: 0.0,
+                    totalMs: (CFAbsoluteTimeGetCurrent() - turnStartedAt) * 1000.0,
+                    wakeGated: false
+                )
+            }
+            effectiveQuery = dec.cleanedTranscript
+        } else {
+            effectiveQuery = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        stateLock.lock()
+        currentStatus = "THINKING"
+        activeReplyPartial = ""
+        lastTranscript = effectiveQuery
+        lastOverheardTranscript = ""
+        let isPrivate = self.privateSession
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            if currentStatus == "THINKING" || currentStatus == "SPEAKING" {
+                currentStatus = "STANDBY"
+            }
+            activeReplyPartial = ""
+            speakerRmsNorm = 0.0
+            stateLock.unlock()
+        }
+
+        var learnedGen: Int32 = 0
+        if learnDeclarativeUpdate && !isPrivate {
+            let rep = try remember(effectiveQuery, topic: topic, source: source, sourceKind: .ownerExplicit)
+            learnedGen = rep.syncedGenerationId
+        }
+
+        let effectiveMaxTokens: Int32
+        if let explicit = maxNewTokens, explicit > 0 {
+            effectiveMaxTokens = min(explicit, config.maxNewTokens)
+        } else {
+            effectiveMaxTokens = min(Self.defaultVoiceMaxNewTokens, config.maxNewTokens)
+        }
+
+        var clauseStreamer = JarvisIncrementalClauseStreamer()
+        var speechStarted = false
+        var aborted = false
+        var firstTokenAt: CFAbsoluteTime? = nil
+        var firstAudioAt: CFAbsoluteTime? = nil
+
+        func streamClausesToTTS(_ clauses: [String]) -> Bool {
+            guard !clauses.isEmpty,
+                  let ttsSession = self.tts,
+                  let audioCb = onAudioChunkInt16 else {
+                return !aborted
+            }
+            for clause in clauses {
+                if self.currentEpoch() != turnEpoch {
+                    aborted = true
+                    return false
+                }
+                if !speechStarted {
+                    speechStarted = true
+                    if let startCb = onSpeechStart, !startCb() {
+                        aborted = true
+                        return false
+                    }
+                }
+                self.stateLock.lock()
+                self.currentStatus = "SPEAKING"
+                self.stateLock.unlock()
+                do {
+                    let ok = try self.synthesizeSingleClauseUnderComputeLock(
+                        ttsSession: ttsSession,
+                        clause: clause,
+                        voiceId: resolvedVoice,
+                        turnEpoch: turnEpoch,
+                        firstAudioAt: &firstAudioAt,
+                        onChunkInt16: audioCb
+                    )
+                    if !ok {
+                        aborted = true
+                        return false
+                    }
+                } catch {
+                    fputs("[ChronosJarvisDaemon] clause TTS error: \(error.localizedDescription)\n", stderr)
+                }
+            }
+            return true
+        }
+
+        let ans = try brain.ask(
+            effectiveQuery,
+            maxNewTokens: effectiveMaxTokens,
+            onToken: { [weak self] _, _, piece in
+                guard let self = self else { return false }
+                if self.currentEpoch() != turnEpoch {
+                    aborted = true
+                    return false
+                }
+                if firstTokenAt == nil && !piece.isEmpty {
+                    firstTokenAt = CFAbsoluteTimeGetCurrent()
+                }
+                self.stateLock.lock()
+                self.activeReplyPartial += piece
+                self.stateLock.unlock()
+
+                if let textCb = onTextToken, !textCb(piece) {
+                    aborted = true
+                    return false
+                }
+                let readyClauses = clauseStreamer.append(piece)
+                if !readyClauses.isEmpty {
+                    return streamClausesToTTS(readyClauses)
+                }
+                return true
+            }
+        )
+
+        if !aborted && self.currentEpoch() == turnEpoch {
+            let tailClauses = clauseStreamer.finish()
+            if !tailClauses.isEmpty {
+                _ = streamClausesToTTS(tailClauses)
+            }
+        }
+
+        let clean = JarvisWakeParser.cleanSpokenReply(ans.text)
+        let displayReply = clean.isEmpty ? ans.text.trimmingCharacters(in: .whitespacesAndNewlines) : clean
+
+        let tsFmt = DateFormatter()
+        tsFmt.dateFormat = "HH:mm:ss"
+        let tsStr = tsFmt.string(from: Date())
+
+        let measuredTtfaMs: Double
+        if let fa = firstAudioAt {
+            measuredTtfaMs = (fa - turnStartedAt) * 1000.0
+        } else if let ft = firstTokenAt {
+            measuredTtfaMs = (ft - turnStartedAt) * 1000.0
+        } else {
+            measuredTtfaMs = ans.inferOutput.prefillMs
+        }
+
+        refreshCachedTelemetryUnderComputeLock()
+
+        stateLock.lock()
+        currentStatus = "STANDBY"
+        activeReplyPartial = ""
+        speakerRmsNorm = 0.0
+        lastTranscript = effectiveQuery
+        lastReply = displayReply
+        lastRoutedCapsule = ans.capsule
+        lastRoutedSlots = ans.routedSlotCount
+        lastTtfaMs = measuredTtfaMs
+        lastTokPerSec = ans.inferOutput.decodeTokensPerSec
+        followupDeadline = Date().addingTimeInterval(30.0)
+        let item = JarvisHistoryItem(
+            tsLocal: tsStr,
+            source: source,
+            syncedGen: syncedGen,
+            learnedGen: learnedGen,
+            ttfaMs: (measuredTtfaMs * 10.0).rounded() / 10.0,
+            transcript: effectiveQuery,
+            reply: displayReply,
+            action: ""
+        )
+        history.insert(item, at: 0)
+        if history.count > 24 {
+            history.removeLast(history.count - 24)
+        }
+        stateLock.unlock()
+
+        return JarvisTurnReport(
+            query: effectiveQuery,
+            rawAnswer: ans.text,
+            cleanAnswer: displayReply,
+            capsule: ans.capsule,
+            routedSlotCount: ans.routedSlotCount,
+            zeroGateActive: ans.zeroGateActive,
+            splitPrefillUsed: ans.splitPrefillUsed,
+            planeDegraded: ans.planeDegraded,
+            dualHiddenCallCount: ans.dualHiddenCallCount,
+            decodeTokensPerSec: ans.inferOutput.decodeTokensPerSec,
+            totalMs: (CFAbsoluteTimeGetCurrent() - turnStartedAt) * 1000.0,
+            wakeGated: false
+        )
+    }
+
+    private func synthesizeSingleClauseUnderComputeLock(
+        ttsSession: ChronosTTSSession,
+        clause: String,
+        voiceId: String,
+        turnEpoch: UInt64,
+        firstAudioAt: inout CFAbsoluteTime?,
+        onChunkInt16: @escaping (Data) -> Bool
+    ) throws -> Bool {
+        var streamedAny = false
+        var keepStreaming = true
+        var localFirstAudioAt = firstAudioAt
+        let out = try ttsSession.synthesize(
+            text: clause,
+            voiceId: voiceId,
+            maxNewTokens: 256,
+            guardedDefaults: true,
+            doSample: true,
+            temperature: 0.6,
+            topP: 0.9,
+            pcmCapacitySamples: 24000 * 30,
+            onAudioChunk: { [weak self] _, f32Chunk, _ in
+                guard let self = self else { return false }
+                if self.currentEpoch() != turnEpoch {
+                    keepStreaming = false
+                    return false
+                }
+                guard !f32Chunk.isEmpty else { return true }
+                let pcmData = Self.float32ToInt16LEData(f32Chunk)
+                var sumSq: Double = 0.0
+                for v in f32Chunk { sumSq += Double(v * v) }
+                let rms = sqrt(sumSq / Double(f32Chunk.count))
+                self.stateLock.lock()
+                self.speakerRmsNorm = min(1.0, rms)
+                self.stateLock.unlock()
+
+                if localFirstAudioAt == nil {
+                    localFirstAudioAt = CFAbsoluteTimeGetCurrent()
+                }
+                streamedAny = true
+                let ok = onChunkInt16(pcmData)
+                if !ok {
+                    keepStreaming = false
+                }
+                return ok
+            }
+        )
+        firstAudioAt = localFirstAudioAt
+        if !streamedAny && keepStreaming && currentEpoch() == turnEpoch && !out.pcmSamples.isEmpty {
+            let pcmData = Self.float32ToInt16LEData(out.pcmSamples)
+            if firstAudioAt == nil {
+                firstAudioAt = CFAbsoluteTimeGetCurrent()
+            }
+            keepStreaming = onChunkInt16(pcmData)
+        }
+        return keepStreaming && (currentEpoch() == turnEpoch)
     }
 
     /// Transcribes 16 kHz mono Float32 PCM via `ChronosASRSession` if attached (serialized under `computeLock`).

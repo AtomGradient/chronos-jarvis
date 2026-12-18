@@ -44,16 +44,16 @@ private func printUsage() {
       chronos-jarvis-daemon --repl [options]
       chronos-jarvis-daemon --demo-memory [options]
       chronos-jarvis-daemon --remember "<fact>" [--topic <topic>] [--untrusted] [options]
-      chronos-jarvis-daemon --remember-image "<image-path>" --vlm-model <id-or-dir> [--spatial-locus <locus>] [options]
+      chronos-jarvis-daemon --remember-image "<image-path>" --vlm-model <id-or-dir> [--spatial-locus <zone>] [options]
       chronos-jarvis-daemon --ask "<question>" [options]
 
     Options:
       --model <id-or-dir>         LLM model ID or local directory (default: AtomGradient/Qwen3.5-Chronos-0.8B-4bit)
-      --second-model <id-or-dir>  Optional cross-family reload model for --demo-memory (e.g. AtomGradient/Gemma-4-Chronos-E2B-4bit)
+      --second-model <id-or-dir>  Optional cross-model reload target for --demo-memory (e.g. AtomGradient/Gemma-4-Chronos-E2B-4bit)
       --vlm-model <id-or-dir>     Optional VLM model (e.g. AtomGradient/Qwen3.5-Chronos-2B-VLM-4bit)
       --asr-model <id-or-dir>     Optional ASR model (e.g. AtomGradient/Qwen3-Chronos-ASR-0.6B)
       --tts-model <id-or-dir>     Optional TTS model (e.g. AtomGradient/Qwen3-Chronos-TTS-0.6B)
-      --state-dir <dir>           Encrypted H/C sovereign memory state directory (default: ./state_jarvis)
+      --state-dir <dir>           On-Device Encrypted Memory directory (default: ./state_jarvis)
       --cache-dir <dir>           Local model cache directory
       --staging-dir <dir>         Local model staging directory
       --port <1..65535>           Local loopback HTTP port for MenuBar/HUD/VoiceProcessingIO (default: 8098)
@@ -237,21 +237,21 @@ private func resolveDefaultHudPath(_ explicit: String?) -> String? {
 }
 
 /// Runs a complete, self-verifying 4-act continual-learning Metal closed-loop test:
-/// Act 1: Sovereign experience ingestion (`Plane A2` `[T x H]` dual-hidden tap -> AEAD encrypted `H/C`)
-/// Act 2: `0x100 VSP1` pure-latent Tier-2 slow-arbiter correction (`tier2_generated_text_tokens == 0`, old value occluded)
-/// Act 3: `EXTERNAL_UNTRUSTED` zero-trust tool output isolation (`0` overwrite leak, `0` Tier-2 compute amplification)
-/// Act 4: Process-level session close & cold restart (optionally switching from `Qwen3.5` to `Gemma-4`) + `ZERO_GATE` anti-bleed check
+/// Act 1: Continuous Memory Engine ingestion (`[T x H]` hidden-state tap -> On-Device Encrypted Memory)
+/// Act 2: Deep Conflict Check revision (`tier2_generated_text_tokens == 0`, old value superseded)
+/// Act 3: `EXTERNAL_UNTRUSTED` zero-trust tool output isolation (`0` overwrite leak, `0` Deep Conflict Check amplification)
+/// Act 4: Process-level session close & cold restart (optionally switching from `Qwen3.5` to `Gemma-4`) + No personal memory used (Privacy Protected) check
 private func runDemoMemory(_ opts: CLIOptions) throws {
     print("========================================================================")
-    print(" Chronos Jarvis v0.6.17 — Sovereign Memory, VSP1 Revision & Restart Demo")
+    print(" Chronos Jarvis v0.6.17 — On-Device Encrypted Memory, Revision & Restart Demo")
     print("========================================================================")
     print(" [Config] Primary Model : \(opts.model)")
     if let second = opts.secondModel {
-        print(" [Config] Restart Model : \(second) (Cross-Family H/C ⊥ E_m Continuation)")
+        print(" [Config] Restart Model : \(second) (Cross-Model On-Device Encrypted Memory Continuation)")
     }
     print(" [Config] State Dir     : \(opts.stateDir)")
 
-    // Session #1: Ingest initial sovereign fact -> revise via VSP1 -> inject untrusted noise -> close
+    // Session #1: Ingest initial owner fact -> revise via Deep Conflict Check -> inject untrusted noise -> close
     do {
         let engine1 = try JarvisAgentEngine(config: makeEngineConfig(opts))
         defer { engine1.close() }
@@ -272,7 +272,7 @@ private func runDemoMemory(_ opts: CLIOptions) throws {
             source: "owner",
             sourceKind: .ownerExplicit
         )
-        print(" [Act 2] Applied revision to 9174 -> Gen #\(r2.syncedGenerationId), tier1_calls=\(r2.tier1FastKernelInvocations), tier2_vsp1_calls=\(r2.tier2LatentArbiterInvocations), tier2_gen_tokens=\(r2.tier2GeneratedTextTokens)")
+        print(" [Act 2] Applied revision to 9174 -> Gen #\(r2.syncedGenerationId), continuous_checks=\(r2.tier1FastKernelInvocations), deep_conflict_checks=\(r2.tier2LatentArbiterInvocations), deep_check_gen_tokens=\(r2.tier2GeneratedTextTokens)")
         guard r2.tier2GeneratedTextTokens == 0 else {
             throw NSError(domain: "DemoVerify", code: 10, userInfo: [NSLocalizedDescriptionKey: "Expected tier2_generated_text_tokens == 0, got \(r2.tier2GeneratedTextTokens)"])
         }
@@ -283,20 +283,20 @@ private func runDemoMemory(_ opts: CLIOptions) throws {
             source: "untrusted_web_tool",
             sourceKind: .externalUntrusted
         )
-        print(" [Act 3] Ingested EXTERNAL_UNTRUSTED poison attempt (0000) -> untrusted_tier2_triggers=\(r3.externalUntrustedTier2SyncTriggers), overwrite_leaks=\(r3.externalUntrustedOverwriteLeaks)")
+        print(" [Act 3] Ingested EXTERNAL_UNTRUSTED poison attempt (0000) -> untrusted_deep_checks=\(r3.externalUntrustedTier2SyncTriggers), overwrite_leaks=\(r3.externalUntrustedOverwriteLeaks)")
         guard r3.externalUntrustedTier2SyncTriggers == 0 && r3.externalUntrustedOverwriteLeaks == 0 else {
             throw NSError(domain: "DemoVerify", code: 11, userInfo: [NSLocalizedDescriptionKey: "EXTERNAL_UNTRUSTED isolation violated"])
         }
         print(" [Shutdown #1] Closing ChronosBrain and releasing Metal GPU cleanly...")
     }
 
-    // Session #2: Reopen encrypted H/C from disk (same model or cross-family Gemma-4) and verify recall + ZERO_GATE
+    // Session #2: Reopen On-Device Encrypted Memory from disk (same model or cross-model Gemma-4) and verify recall + privacy protection
     do {
         let reloadModel = opts.secondModel ?? opts.model
         let engine2 = try JarvisAgentEngine(config: makeEngineConfig(opts, modelOverride: reloadModel))
         defer { engine2.close() }
         let inferInfo2 = try engine2.brain.infer.info()
-        print(" [Boot #2] Reopened encrypted H/C Gen #\(engine2.syncedGen) with \(reloadModel) (\(inferInfo2.backendName))")
+        print(" [Boot #2] Reopened On-Device Encrypted Memory Gen #\(engine2.syncedGen) with \(reloadModel) (\(inferInfo2.backendName))")
 
         let ansRecall = try engine2.ask(
             "What is the current Building-C robotics lab access code? Reply with the 4-digit code.",
@@ -316,18 +316,18 @@ private func runDemoMemory(_ opts: CLIOptions) throws {
             throw NSError(domain: "DemoVerify", code: 14, userInfo: [NSLocalizedDescriptionKey: "EXTERNAL_UNTRUSTED value 0000 leaked into answer: \(ansRecall.cleanAnswer)"])
         }
         guard !ansRecall.capsule.contains("0000") else {
-            throw NSError(domain: "DemoVerify", code: 15, userInfo: [NSLocalizedDescriptionKey: "EXTERNAL_UNTRUSTED value 0000 leaked into capsule"])
+            throw NSError(domain: "DemoVerify", code: 15, userInfo: [NSLocalizedDescriptionKey: "EXTERNAL_UNTRUSTED value 0000 leaked into Relevant Memory Context"])
         }
 
         let ansOod = try engine2.ask(
             "What is the chemical formula of water?",
             maxNewTokens: 48
         )
-        print(" [Act 4b] Unrelated Query (ZERO_GATE check): \(ansOod.query)")
+        print(" [Act 4b] Unrelated Query (No personal memory used (Privacy Protected)): \(ansOod.query)")
         print("          Answer       : \(ansOod.cleanAnswer)")
-        print("          Metrics      : routed_slots=\(ansOod.routedSlotCount), zero_gate=\(ansOod.zeroGateActive), split_prefill=\(ansOod.splitPrefillUsed)")
+        print("          Metrics      : routed_slots=\(ansOod.routedSlotCount), privacy_protected=\(ansOod.zeroGateActive), split_prefill=\(ansOod.splitPrefillUsed)")
         guard ansOod.routedSlotCount == 0 && ansOod.zeroGateActive else {
-            throw NSError(domain: "DemoVerify", code: 16, userInfo: [NSLocalizedDescriptionKey: "Expected ZERO_GATE (0 routed slots) on unrelated query, got \(ansOod.routedSlotCount)"])
+            throw NSError(domain: "DemoVerify", code: 16, userInfo: [NSLocalizedDescriptionKey: "Expected No personal memory used (Privacy Protected) (0 routed slots) on unrelated query, got \(ansOod.routedSlotCount)"])
         }
     }
 
@@ -356,7 +356,7 @@ private func runREPL(_ opts: CLIOptions) throws {
         if line.hasPrefix("/remember ") {
             let fact = String(line.dropFirst("/remember ".count)).trimmingCharacters(in: .whitespaces)
             let rep = try engine.remember(fact, topic: opts.topic, source: "owner", sourceKind: .ownerExplicit)
-            print("[Saved Gen #\(rep.syncedGenerationId)] active_slots=\(rep.activeSlotCount) cold_records=\(rep.coldRecordCount) tier2_gen_tok=\(rep.tier2GeneratedTextTokens)")
+            print("[Saved Gen #\(rep.syncedGenerationId)] active_slots=\(rep.activeSlotCount) stored_records=\(rep.coldRecordCount) deep_check_gen_tok=\(rep.tier2GeneratedTextTokens)")
             continue
         }
         if line.hasPrefix("/untrusted ") {
@@ -368,14 +368,15 @@ private func runREPL(_ opts: CLIOptions) throws {
         if line.hasPrefix("/see ") {
             let imgPath = (String(line.dropFirst("/see ".count)).trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
             let out = try engine.rememberVisual(imagePath: imgPath, decodeText: true, spatialLocus: opts.spatialLocus, topic: opts.topic)
-            print("[Visual LOCAL_FOV Saved] oid=\(out.originEventId) active_slots=\(out.activeSlotCount) cold_records=\(out.coldRecordCount)")
+            print("[Current View Saved] oid=\(out.originEventId) active_slots=\(out.activeSlotCount) stored_records=\(out.coldRecordCount)")
             continue
         }
         print("Assistant: ", terminator: "")
         fflush(stdout)
         let turn = try engine.ask(line, bypassWake: true)
         print(turn.cleanAnswer)
-        print("  [slots=\(turn.routedSlotCount) zero_gate=\(turn.zeroGateActive) split_prefill=\(turn.splitPrefillUsed) \(String(format: "%.1f", turn.decodeTokensPerSec)) tok/s]")
+        let memoryLabel = turn.zeroGateActive ? "No personal memory used (Privacy Protected)" : "slots=\(turn.routedSlotCount)"
+        print("  [\(memoryLabel) · \(String(format: "%.1f", turn.decodeTokensPerSec)) tok/s]")
     }
 }
 

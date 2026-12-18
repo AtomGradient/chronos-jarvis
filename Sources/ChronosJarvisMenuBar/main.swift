@@ -101,6 +101,102 @@ final class NativeMacPttRecorder {
     }
 }
 
+final class NativePcm24kStreamPlayer {
+    private let lock = NSLock()
+    private let engine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000.0, channels: 1, interleaved: false)!
+    private var attached = false
+
+    func enqueueInt16LE(_ pcmData: Data) {
+        let sampleCount = pcmData.count / 2
+        guard sampleCount > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let dst = buf.floatChannelData?[0] else { return }
+        buf.frameLength = AVAudioFrameCount(sampleCount)
+        pcmData.withUnsafeBytes { rawBuf in
+            guard let src = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<sampleCount {
+                let lo = UInt16(src[i * 2])
+                let hi = UInt16(src[i * 2 + 1]) << 8
+                let s16 = Int16(bitPattern: lo | hi)
+                dst[i] = Float(s16) / 32768.0
+            }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if !attached {
+            engine.attach(playerNode)
+            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+            attached = true
+        }
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        playerNode.scheduleBuffer(buf, completionHandler: nil)
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
+    func stopImmediately() {
+        lock.lock()
+        defer { lock.unlock() }
+        if attached && playerNode.isPlaying {
+            playerNode.stop()
+        }
+    }
+}
+
+final class MenuBarSSEStreamTask: NSObject, URLSessionDataDelegate {
+    private var session: URLSession?
+    private var dataTask: URLSessionDataTask?
+    private var sseBuffer = ""
+    private let onEvent: ([String: Any]) -> Void
+    private let onFinish: () -> Void
+
+    init(request: URLRequest, onEvent: @escaping ([String: Any]) -> Void, onFinish: @escaping () -> Void) {
+        self.onEvent = onEvent
+        self.onFinish = onFinish
+        super.init()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 45.0
+        cfg.timeoutIntervalForResource = 120.0
+        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.session = sess
+        let task = sess.dataTask(with: request)
+        self.dataTask = task
+        task.resume()
+    }
+
+    func cancel() {
+        dataTask?.cancel()
+        session?.invalidateAndCancel()
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let chunk = String(data: data, encoding: .utf8) else { return }
+        sseBuffer += chunk
+        while let sep = sseBuffer.range(of: "\n\n") {
+            let block = String(sseBuffer[..<sep.lowerBound])
+            sseBuffer.removeSubrange(..<sep.upperBound)
+            for line in block.split(separator: "\n") {
+                guard line.hasPrefix("data:") else { continue }
+                let jsonText = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if let d = jsonText.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                    onEvent(obj)
+                }
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        onFinish()
+    }
+}
+
 private enum V9Palette {
     static let cyan   = NSColor(srgbRed: 0x3B/255.0, green: 0xC9/255.0, blue: 0xF0/255.0, alpha: 1.0)
     static let purple = NSColor(srgbRed: 0x9B/255.0, green: 0x8C/255.0, blue: 0xFF/255.0, alpha: 1.0)
@@ -590,6 +686,11 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var lastIconSym = ""
     private var lastIconUpd: TimeInterval = 0, lastLevelsReqAt: TimeInterval = 0
     private var l1aStandbySince: Date?
+    private let pcmPlayer = NativePcm24kStreamPlayer()
+    private var activeSSETask: MenuBarSSEStreamTask?
+    private var isMenuStreamingTurn = false
+    private var streamedQuestionText = ""
+    private var streamedReplyPartial = ""
     private let pttRecorder = NativeMacPttRecorder()
     private lazy var pttCoord = PttCaptureCoordinator(
         minSubmitSamples: 2400,
@@ -716,11 +817,11 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             self.postJSON(path: "/api/config", body: ["disclosure_mode": next, "disclosure_ttl_s": 1800])
         }
         vc.onExitShowcaseNow = { [weak self] in self?.postJSON(path: "/api/config", body: ["disclosure_mode": "METRICS_ONLY"]) }
-        vc.onAskText = { [weak self] q in self?.postJSON(path: "/api/ask", body: ["text": q, "speak": true, "bypass_wake": true], timeout: 35.0) }
+        vc.onAskText = { [weak self] q in self?.startStreamingAsk(queryText: q, speak: true, source: "menubar_text") }
         vc.onToggleMute = { [weak self] in guard let s = self else { return }; s.postJSON(path: "/api/config", body: ["mic_muted": !s.isMuted]) }
         vc.onToggleWakeGate = { [weak self] in guard let s = self else { return }; s.postJSON(path: "/api/config", body: ["require_wake_word": !s.requireWakeWord]) }
         vc.onTogglePrivate = { [weak self] in guard let s = self else { return }; s.postJSON(path: "/api/config", body: ["private_session": !s.privateSession]) }
-        vc.onInterrupt = { [weak self] in self?.postJSON(path: "/v1/audio/interrupt", body: [:]) }
+        vc.onInterrupt = { [weak self] in self?.interruptActiveTurn() }
         vc.onSelectVoice = { [weak self] spk in self?.postJSON(path: "/api/config", body: ["speaker": spk]) }
         vc.onOpenHUD = { [weak self] in
             guard let self = self else { return }
@@ -802,7 +903,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         hotKeyHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
             guard let self = self, self.pttCoord.engageIfCurrent(pressID: pressID) else { return }
             self.hotKeyPttEngaged = true; self.activePttSeq = Int(pressID)
-            self.postJSON(path: "/v1/audio/interrupt", body: [:])
+            self.interruptActiveTurn()
             self.postJSON(path: "/api/audio_meter", body: ["owner": self.pttOwnerID, "session_seq": self.activePttSeq, "ptt_hold": true, "recording": true])
             self.showPanel(mode: .capsuleL1a, focusInput: false)
         }
@@ -824,24 +925,138 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         case .shortTap:
             hotKeyPttEngaged = false
-            if currentStatus == "THINKING" || currentStatus == "SPEAKING" { postJSON(path: "/v1/audio/interrupt", body: [:]) }
+            if isMenuStreamingTurn || currentStatus == "THINKING" || currentStatus == "SPEAKING" { interruptActiveTurn() }
             else if panel.isVisible && vc.mode == .panelL1b { panel.orderOut(nil); syncAnimTimer() }
             else { showPanel(mode: .panelL1b, focusInput: true) }
         }
     }
 
-    private func submitPttAudio16k(_ samples: [Float]) {
-        guard !samples.isEmpty, let u = URL(string: "http://127.0.0.1:\(port)/api/ask_audio") else { return }
-        var req = URLRequest(url: u); req.httpMethod = "POST"; req.timeoutInterval = 35.0
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        req.httpBody = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
-            if let err = err {
-                fputs("[JarvisMenuBar] POST /api/ask_audio error: \(err.localizedDescription)\n", stderr)
-            } else if let code = (resp as? HTTPURLResponse)?.statusCode, !(200...299).contains(code) {
-                fputs("[JarvisMenuBar] POST /api/ask_audio status=\(code)\n", stderr)
+    private func interruptActiveTurn() {
+        activeSSETask?.cancel()
+        activeSSETask = nil
+        isMenuStreamingTurn = false
+        streamedReplyPartial = ""
+        pcmPlayer.stopImmediately()
+        postJSON(path: "/v1/audio/interrupt", body: [:])
+    }
+
+    private func startStreamingAsk(queryText: String, speak: Bool, source: String) {
+        let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let u = URL(string: "http://127.0.0.1:\(port)/v1/ask_stream") else { return }
+        activeSSETask?.cancel()
+        pcmPlayer.stopImmediately()
+
+        isMenuStreamingTurn = true
+        streamedQuestionText = trimmed
+        streamedReplyPartial = ""
+        if disclosureMode != "METRICS_ONLY" && !privateSession && lastSecretRedacted == 0 {
+            vc.userQLabel.isHidden = false
+            vc.userQLabel.stringValue = "问：\(trimmed)"
+            vc.userQLabel.textColor = .secondaryLabelColor
+            vc.replyALabel.stringValue = "…"
+            vc.replyALabel.textColor = .labelColor
+            vc.capsuleSubtitle.stringValue = "正在思考…"
+        }
+        vc.isBusyTurn = true
+        vc.sendOrStopBtn.title = "打断"
+        vc.capsuleInterruptBtn.isHidden = false
+
+        let body: [String: Any] = [
+            "text": trimmed,
+            "speak": speak,
+            "stream_audio": speak,
+            "bypass_wake": true,
+            "max_tokens": 160,
+            "source": source,
+        ]
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = payload
+
+        var taskBox: MenuBarSSEStreamTask? = nil
+        let streamTask = MenuBarSSEStreamTask(
+            request: req,
+            onEvent: { [weak self] ev in
+                guard let self = self else { return }
+                let evType = (ev["type"] as? String) ?? ""
+                if evType == "audio",
+                   let b64 = ev["pcm_s16le_b64"] as? String,
+                   let pcmData = Data(base64Encoded: b64) {
+                    self.pcmPlayer.enqueueInt16LE(pcmData)
+                } else if evType == "delta" || evType == "done" {
+                    let nextText = (ev["partial"] as? String) ?? (ev["answer"] as? String) ?? ""
+                    DispatchQueue.main.async {
+                        guard self.isMenuStreamingTurn else { return }
+                        if !nextText.isEmpty {
+                            self.streamedReplyPartial = nextText
+                            if self.disclosureMode != "METRICS_ONLY" && !self.privateSession && self.lastSecretRedacted == 0 {
+                                self.vc.userQLabel.isHidden = false
+                                self.vc.userQLabel.stringValue = "问：\(self.streamedQuestionText)"
+                                self.vc.replyALabel.stringValue = "答：\(nextText)"
+                                self.vc.replyALabel.textColor = .labelColor
+                                self.vc.capsuleSubtitle.stringValue = nextText
+                            }
+                        }
+                    }
+                }
+            },
+            onFinish: { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if self.activeSSETask === taskBox {
+                        self.activeSSETask = nil
+                        self.isMenuStreamingTurn = false
+                    }
+                    self.pollBrainStatus()
+                }
             }
-            DispatchQueue.main.async { self?.pollBrainStatus() }
+        )
+        taskBox = streamTask
+        activeSSETask = streamTask
+    }
+
+    private static func encodeMono16kWav(_ samples: [Float]) -> Data {
+        var wav = Data(capacity: 44 + samples.count * 2)
+        let dataBytes = UInt32(samples.count * 2)
+        let riffBytes = UInt32(36) + dataBytes
+        func putASCII(_ s: String) { wav.append(contentsOf: s.utf8) }
+        func putU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) } }
+        func putU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) } }
+        putASCII("RIFF"); putU32(riffBytes); putASCII("WAVEfmt ")
+        putU32(16); putU16(1); putU16(1); putU32(16000); putU32(32000); putU16(2); putU16(16)
+        putASCII("data"); putU32(dataBytes)
+        for f in samples {
+            let clamped = max(-1.0, min(1.0, f.isFinite ? f : 0.0))
+            var s16 = Int16((clamped * 32767.0).rounded()).littleEndian
+            withUnsafeBytes(of: &s16) { wav.append(contentsOf: $0) }
+        }
+        return wav
+    }
+
+    private func submitPttAudio16k(_ samples: [Float]) {
+        guard !samples.isEmpty, let u = URL(string: "http://127.0.0.1:\(port)/v1/audio/transcriptions") else { return }
+        var req = URLRequest(url: u); req.httpMethod = "POST"; req.timeoutInterval = 20.0
+        req.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.encodeMono16kWav(samples)
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self = self else { return }
+            if let err = err {
+                fputs("[JarvisMenuBar] POST /v1/audio/transcriptions error: \(err.localizedDescription)\n", stderr)
+                return
+            }
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let data = data,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let text = (obj["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                DispatchQueue.main.async { self.pollBrainStatus() }
+                return
+            }
+            DispatchQueue.main.async {
+                self.startStreamingAsk(queryText: text, speak: true, source: "ptt_audio")
+            }
         }.resume()
     }
 
@@ -895,25 +1110,32 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         syncAnimTimer()
     }
 
+    private static let kAnimFps: CGFloat = 18.0
+
     private func syncAnimTimer() {
         let activeDyn = brainOnline && lastSecretRedacted == 0 &&
-            (currentStatus == "LISTENING" || currentStatus == "THINKING" || currentStatus == "SPEAKING" ||
+            (isMenuStreamingTurn || currentStatus == "LISTENING" || currentStatus == "THINKING" || currentStatus == "SPEAKING" ||
              (!isMuted && rawMicRms >= 0.008))
-        let need60fps = panel.isVisible || activeDyn
-        if need60fps && animTimer == nil {
-            animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.stepAnimationFrame() }
-        } else if !need60fps, let t = animTimer {
+        let needAnim = activeDyn
+        if needAnim && animTimer == nil {
+            animTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(1.0 / Self.kAnimFps), repeats: true) { [weak self] _ in
+                self?.stepAnimationFrame()
+            }
+        } else if !needAnim, let t = animTimer {
             t.invalidate(); animTimer = nil
+            stepAnimationFrame()
         }
     }
 
     private func stepAnimationFrame() {
+        let fps = Self.kAnimFps
+        let dt: CGFloat = 1.0 / fps
         if panel.isVisible && !isMuted && currentLifecycle == "READY" { pollFastLevelsIfNeeded() }
         let micActive = !isMuted && (currentStatus == "LISTENING" || (currentStatus == "STANDBY" && rawMicRms >= 0.008))
-        envMic = stepEnvelope(current: envMic, target: micActive ? rmsToNormDB(rawMicRms) : 0.0, dt: 1.0 / 60.0, attack: 0.04, release: 0.18)
-        envSpk = stepEnvelope(current: envSpk, target: (currentStatus == "SPEAKING") ? rmsToNormDB(rawSpkRms) : 0.0, dt: 1.0 / 60.0, attack: 0.04, release: 0.25)
+        envMic = stepEnvelope(current: envMic, target: micActive ? rmsToNormDB(rawMicRms) : 0.0, dt: dt, attack: 0.05, release: 0.18)
+        envSpk = stepEnvelope(current: envSpk, target: (currentStatus == "SPEAKING") ? rmsToNormDB(rawSpkRms) : 0.0, dt: dt, attack: 0.05, release: 0.25)
         let period: CGFloat = (currentStatus == "THINKING" && activeElapsedMs <= 5000) ? 2.4 : 3.2
-        phaseRad = (phaseRad + (2.0 * .pi) / (60.0 * period)).truncatingRemainder(dividingBy: 2.0 * .pi)
+        phaseRad = (phaseRad + (2.0 * .pi) / (fps * period)).truncatingRemainder(dividingBy: 2.0 * .pi)
 
         var orbColor = V9Palette.cyan, env: CGFloat = 0.0
         if lastSecretRedacted != 0 || privateSession { orbColor = V9Palette.amber }
@@ -941,7 +1163,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func pollFastLevelsIfNeeded() {
         let now = Date().timeIntervalSinceReferenceDate
-        guard now - lastLevelsReqAt >= 0.06, let u = URL(string: "http://127.0.0.1:\(port)/api/levels") else { return }
+        guard now - lastLevelsReqAt >= 0.12, let u = URL(string: "http://127.0.0.1:\(port)/api/levels") else { return }
         lastLevelsReqAt = now
         var req = URLRequest(url: u); req.timeoutInterval = 0.3
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
@@ -1249,7 +1471,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
                 self.vc.statusBadge.stringValue = headline; self.vc.statusBadge.textColor = headCol
                 self.vc.capsuleHeadline.stringValue = headline
-                self.vc.isBusyTurn = (st == "THINKING" || st == "SPEAKING")
+                self.vc.isBusyTurn = self.isMenuStreamingTurn || (st == "THINKING" || st == "SPEAKING")
                 self.vc.sendOrStopBtn.title = self.vc.isBusyTurn ? "打断" : "发送"
                 self.vc.capsuleInterruptBtn.isHidden = !self.vc.isBusyTurn
 
@@ -1258,6 +1480,15 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 else if !lastOverheard.isEmpty && disc != "METRICS_ONLY" && secRed == 0 && !priv {
                     self.vc.subStatusLabel.stringValue = "没有喊「\(wakeShown)」，我先安静待命"
                     self.vc.subStatusLabel.textColor = V9Palette.cyan
+                } else if self.isMenuStreamingTurn {
+                    let qLive = self.streamedQuestionText
+                    let aLive = !self.streamedReplyPartial.isEmpty ? self.streamedReplyPartial : partialA
+                    self.vc.userQLabel.isHidden = false
+                    self.vc.userQLabel.stringValue = "问：\(qLive)"
+                    self.vc.userQLabel.textColor = .secondaryLabelColor
+                    self.vc.replyALabel.stringValue = aLive.isEmpty ? "…" : "答：\(aLive)"
+                    self.vc.replyALabel.textColor = .labelColor
+                    self.vc.capsuleSubtitle.stringValue = aLive.isEmpty ? "正在思考…" : aLive
                 } else { self.vc.subStatusLabel.stringValue = ttfa > 0.5 ? String(format: "数据不离开本机 · 响应耗时 %.0f 毫秒", ttfa) : "数据不离开本机"; self.vc.subStatusLabel.textColor = .secondaryLabelColor }
 
                 if disc == "LAB_SHOWCASE" {
@@ -1268,6 +1499,15 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 } else if disc == "PUBLIC_TEXT_PRIVATE_BADGE" {
                     self.vc.showcaseBanner.isHidden = true; self.vc.discBtn.title = "显示对话"
                     self.vc.discBtn.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "显示对话"); self.vc.discBtn.contentTintColor = .labelColor
+                } else if self.isMenuStreamingTurn {
+                    let qLive = self.streamedQuestionText
+                    let aLive = !self.streamedReplyPartial.isEmpty ? self.streamedReplyPartial : partialA
+                    self.vc.userQLabel.isHidden = false
+                    self.vc.userQLabel.stringValue = "问：\(qLive)"
+                    self.vc.userQLabel.textColor = .secondaryLabelColor
+                    self.vc.replyALabel.stringValue = aLive.isEmpty ? "…" : "答：\(aLive)"
+                    self.vc.replyALabel.textColor = .labelColor
+                    self.vc.capsuleSubtitle.stringValue = aLive.isEmpty ? "正在思考…" : aLive
                 } else {
                     self.vc.showcaseBanner.isHidden = true; self.vc.discBtn.title = "仅统计"
                     self.vc.discBtn.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "仅统计"); self.vc.discBtn.contentTintColor = .secondaryLabelColor
@@ -1287,6 +1527,15 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     self.vc.userQLabel.isHidden = false; self.vc.userQLabel.stringValue = "对话内容不在界面显示"; self.vc.userQLabel.textColor = .secondaryLabelColor
                     self.vc.replyALabel.stringValue = "只显示统计 · 点右上角按钮可显示对话"; self.vc.replyALabel.textColor = .secondaryLabelColor
                     self.vc.capsuleSubtitle.stringValue = "单击展开迷你面板"
+                } else if self.isMenuStreamingTurn {
+                    let qLive = self.streamedQuestionText
+                    let aLive = !self.streamedReplyPartial.isEmpty ? self.streamedReplyPartial : partialA
+                    self.vc.userQLabel.isHidden = false
+                    self.vc.userQLabel.stringValue = "问：\(qLive)"
+                    self.vc.userQLabel.textColor = .secondaryLabelColor
+                    self.vc.replyALabel.stringValue = aLive.isEmpty ? "…" : "答：\(aLive)"
+                    self.vc.replyALabel.textColor = .labelColor
+                    self.vc.capsuleSubtitle.stringValue = aLive.isEmpty ? "正在思考…" : aLive
                 } else {
                     let ans = !partialA.isEmpty ? partialA : lastA
                     if !lastOverheard.isEmpty && partialA.isEmpty {
@@ -1296,7 +1545,16 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                         if ans.isEmpty {
                             self.vc.replyALabel.stringValue = "没有喊「\(wakeShown)」，我先不回应"
                             self.vc.replyALabel.textColor = .secondaryLabelColor
-                        } else {
+                        } else if self.isMenuStreamingTurn {
+                    let qLive = self.streamedQuestionText
+                    let aLive = !self.streamedReplyPartial.isEmpty ? self.streamedReplyPartial : partialA
+                    self.vc.userQLabel.isHidden = false
+                    self.vc.userQLabel.stringValue = "问：\(qLive)"
+                    self.vc.userQLabel.textColor = .secondaryLabelColor
+                    self.vc.replyALabel.stringValue = aLive.isEmpty ? "…" : "答：\(aLive)"
+                    self.vc.replyALabel.textColor = .labelColor
+                    self.vc.capsuleSubtitle.stringValue = aLive.isEmpty ? "正在思考…" : aLive
+                } else {
                             self.vc.replyALabel.stringValue = "答：\(ans)"
                             self.vc.replyALabel.textColor = .labelColor
                         }
@@ -1305,7 +1563,16 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                         self.vc.userQLabel.isHidden = true
                         self.vc.replyALabel.stringValue = "还没有对话 · 输入问题，或按住 ⌃⌥Space 说话"; self.vc.replyALabel.textColor = .secondaryLabelColor
                         self.vc.capsuleSubtitle.stringValue = "单击展开迷你面板"
-                    } else {
+                    } else if self.isMenuStreamingTurn {
+                    let qLive = self.streamedQuestionText
+                    let aLive = !self.streamedReplyPartial.isEmpty ? self.streamedReplyPartial : partialA
+                    self.vc.userQLabel.isHidden = false
+                    self.vc.userQLabel.stringValue = "问：\(qLive)"
+                    self.vc.userQLabel.textColor = .secondaryLabelColor
+                    self.vc.replyALabel.stringValue = aLive.isEmpty ? "…" : "答：\(aLive)"
+                    self.vc.replyALabel.textColor = .labelColor
+                    self.vc.capsuleSubtitle.stringValue = aLive.isEmpty ? "正在思考…" : aLive
+                } else {
                         self.vc.userQLabel.isHidden = false; self.vc.userQLabel.stringValue = lastQ.isEmpty ? "正在回答…" : "问：\(lastQ)"
                         self.vc.userQLabel.textColor = .secondaryLabelColor
                         self.vc.replyALabel.stringValue = ans.isEmpty ? "…" : "答：\(ans)"; self.vc.replyALabel.textColor = .labelColor

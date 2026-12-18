@@ -265,3 +265,202 @@ public enum JarvisWakeParser {
         return merged
     }
 }
+
+/// Stateful incremental sentence/clause extractor for live LLM `onToken` -> TTS pipelining.
+/// Suppresses `<think>...</think>`, `<|channel>thought...<channel|>`, `<action>...</action>`,
+/// and `<tool_call>...</tool_call>` spans in real time, then cuts the very first spoken clause
+/// eagerly (on any sentence terminator or at the first natural comma/pause after ~12 chars)
+/// so Time-To-First-Audio stays sub-second without waiting for the full LLM completion.
+public struct JarvisIncrementalClauseStreamer: Sendable {
+    private static let hiddenBlocks: [(open: String, close: String)] = [
+        ("<think>", "</think>"),
+        ("<|channel>thought", "<channel|>"),
+        ("<action>", "</action>"),
+        ("<tool_call>", "</tool_call>"),
+    ]
+    private static let hardTerminators: Set<Character> = ["。", "！", "？", "；", "!", "?", ";"]
+    private static let closingQuotes: Set<Character> = ["”", "\"", "’", "'", "）", ")", "】", "]"]
+    private static let softBreaks: Set<Character> = ["，", ",", "：", ":", "、", "—"]
+
+    private var rawPending: String = ""
+    private var activeCloseTag: String? = nil
+    private var speechBuffer: String = ""
+    public private(set) var emittedClauseCount: Int = 0
+
+    public init() {}
+
+    public mutating func append(_ piece: String) -> [String] {
+        guard !piece.isEmpty else { return [] }
+        rawPending.append(piece)
+        drainSanitizedVisibleText()
+        return extractReadyClauses(flushingAll: false)
+    }
+
+    public mutating func finish() -> [String] {
+        if activeCloseTag != nil {
+            // Unclosed thought/tool block at EOS: drop unclosed hidden tail safely.
+            rawPending.removeAll(keepingCapacity: false)
+            activeCloseTag = nil
+        } else if !rawPending.isEmpty {
+            appendFilteredVisible(rawPending)
+            rawPending.removeAll(keepingCapacity: false)
+        }
+        return extractReadyClauses(flushingAll: true)
+    }
+
+    private mutating func drainSanitizedVisibleText() {
+        while !rawPending.isEmpty {
+            if let closeTag = activeCloseTag {
+                if let closeRange = rawPending.range(of: closeTag, options: [.caseInsensitive]) {
+                    rawPending.removeSubrange(rawPending.startIndex..<closeRange.upperBound)
+                    activeCloseTag = nil
+                    continue
+                }
+                // Keep only a bounded suffix that could match part of `closeTag` across token boundaries.
+                let keepCount = max(0, closeTag.count - 1)
+                if rawPending.count > keepCount {
+                    rawPending = String(rawPending.suffix(keepCount))
+                }
+                return
+            }
+
+            // Find earliest full open tag if any.
+            var earliestMatch: (range: Range<String.Index>, close: String)? = nil
+            for blk in Self.hiddenBlocks {
+                if let r = rawPending.range(of: blk.open, options: [.caseInsensitive]) {
+                    if earliestMatch == nil || r.lowerBound < earliestMatch!.range.lowerBound {
+                        earliestMatch = (r, blk.close)
+                    }
+                }
+            }
+            if let hit = earliestMatch {
+                if hit.range.lowerBound > rawPending.startIndex {
+                    appendFilteredVisible(String(rawPending[rawPending.startIndex..<hit.range.lowerBound]))
+                }
+                rawPending.removeSubrange(rawPending.startIndex..<hit.range.upperBound)
+                activeCloseTag = hit.close
+                continue
+            }
+
+            // Hold back any trailing `<...` prefix that might still complete into a hidden block open tag.
+            if let ltIdx = rawPending.lastIndex(of: "<") {
+                let tail = String(rawPending[ltIdx...]).lowercased()
+                let couldMatchOpen = Self.hiddenBlocks.contains { $0.open.lowercased().hasPrefix(tail) }
+                if couldMatchOpen {
+                    if ltIdx > rawPending.startIndex {
+                        appendFilteredVisible(String(rawPending[rawPending.startIndex..<ltIdx]))
+                        rawPending.removeSubrange(rawPending.startIndex..<ltIdx)
+                    }
+                    return
+                }
+            }
+
+            appendFilteredVisible(rawPending)
+            rawPending.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private mutating func appendFilteredVisible(_ text: String) {
+        for u in text.unicodeScalars {
+            if u == "*" || u == "`" || u == "#" { continue }
+            if (0xFE00...0xFE0F).contains(u.value) || u.value == 0x200D || u.value == 0x20E3 { continue }
+            if (0x1F000...0x1FAFF).contains(u.value) { continue }
+            if u.value >= 0x2300 && (u.properties.isEmojiPresentation || u.properties.generalCategory == .otherSymbol) {
+                continue
+            }
+            speechBuffer.unicodeScalars.append(u)
+        }
+    }
+
+    private static func pronounceableCount(_ s: String) -> Int {
+        s.unicodeScalars.filter { u in
+            CharacterSet.alphanumerics.contains(u)
+                || (0x4E00...0x9FFF).contains(u.value)
+                || (0x3400...0x4DBF).contains(u.value)
+        }.count
+    }
+
+    private mutating func extractReadyClauses(flushingAll: Bool) -> [String] {
+        if flushingAll {
+            let remaining = speechBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            speechBuffer.removeAll(keepingCapacity: false)
+            guard !remaining.isEmpty else { return [] }
+            let split = JarvisWakeParser.splitIntoSpokenClauses(remaining)
+            emittedClauseCount += split.count
+            return split
+        }
+
+        var emitted: [String] = []
+        while !speechBuffer.isEmpty {
+            let chars = Array(speechBuffer)
+            var cutEnd: Int? = nil
+            let softMinPronounceable = (emittedClauseCount == 0) ? 8 : 22
+            let softMinTotalChars = (emittedClauseCount == 0) ? 10 : 28
+            let hardMinPronounceable = (emittedClauseCount == 0) ? 2 : 4
+
+            var i = 0
+            while i < chars.count {
+                let ch = chars[i]
+                if ch == "\n" || ch == "\r" {
+                    let prefix = String(chars[0..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if Self.pronounceableCount(prefix) >= hardMinPronounceable {
+                        cutEnd = i + 1
+                        break
+                    } else if prefix.isEmpty {
+                        // Drop leading newlines
+                        cutEnd = i + 1
+                        break
+                    }
+                }
+
+                let isDecimalDot: Bool = {
+                    guard ch == "." else { return false }
+                    let prevDigit = (i > 0) && chars[i - 1].isASCII && chars[i - 1].isNumber
+                    // Wait for 1 lookahead char after ASCII '.' in case next token starts with a digit!
+                    if i + 1 >= chars.count {
+                        return prevDigit
+                    }
+                    let nextDigit = chars[i + 1].isASCII && chars[i + 1].isNumber
+                    return prevDigit && nextDigit
+                }()
+
+                if Self.hardTerminators.contains(ch) || (ch == "." && !isDecimalDot && i + 1 < chars.count) {
+                    var endIdx = i + 1
+                    while endIdx < chars.count && Self.closingQuotes.contains(chars[endIdx]) {
+                        endIdx += 1
+                    }
+                    // Wait 1 extra token if terminator is right at buffer end and a closing quote might follow,
+                    // except for Clause #0 where immediate sub-second TTFA takes priority.
+                    if endIdx == chars.count && emittedClauseCount > 0 && !["\n", "\r"].contains(ch) {
+                        break
+                    }
+                    let candidate = String(chars[0..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if Self.pronounceableCount(candidate) >= hardMinPronounceable {
+                        cutEnd = endIdx
+                        break
+                    }
+                } else if (i + 1) >= softMinTotalChars && Self.softBreaks.contains(ch) {
+                    // Do not split right on a colon introducer ("如下：") unless it's already long.
+                    let isColon = (ch == "：" || ch == ":")
+                    if !isColon || (i + 1) >= 24 {
+                        let candidate = String(chars[0...i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if Self.pronounceableCount(candidate) >= softMinPronounceable {
+                            cutEnd = i + 1
+                            break
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            guard let cut = cutEnd else { break }
+            let chunk = String(chars[0..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+            speechBuffer = (cut < chars.count) ? String(chars[cut..<chars.count]) : ""
+            if Self.pronounceableCount(chunk) > 0 {
+                emitted.append(chunk)
+                emittedClauseCount += 1
+            }
+        }
+        return emitted
+    }
+}

@@ -258,6 +258,7 @@
 <script>
 let liveState = { status: "STANDBY", mic_rms: 0, speaker_rms: 0, followup_remaining_s: 0 };
 let cfgInitialized = false, renderedVoiceSig = "", configMutationEpoch = 0, configInflightCount = 0, pollIssueSeq = 0, pollAppliedSeq = 0;
+let hudStreamInFlight = false, hudStreamAbortCtrl = null;
 const escHtml = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const disclosureRank = m => (m === "LAB_SHOWCASE" ? 2 : (m === "PUBLIC_TEXT_PRIVATE_BADGE" ? 1 : 0));
 
@@ -343,12 +344,14 @@ function applyStatusSnapshot(s) {
         : (dm === "METRICS_ONLY" ? "问：（对话内容已隐藏）" : `问：喊「${wakeShown}」开始提问…`)));
 
   const und = (s.active_turn_tts_underruns || 0) > 0 ? " [播报有卡顿，文字已显示]" : "";
-  document.getElementById("liveA").textContent = (s.active_reply_partial && isActiveTurn)
-    ? (s.active_reply_partial + und)
-    : (s.last_reply ? s.last_reply
-      : ((ovHeard && !isActiveTurn && dm !== "METRICS_ONLY") ? `（安静待命中，喊「${wakeShown}」我再回应）`
-        : ((isPending || isActiveTurn) ? "（正在查找相关记录…）"
-          : (dm === "METRICS_ONLY" ? "（隐私模式下已隐藏详细记录）" : `${agName}已就绪，随时为您服务。`))));
+  if (!hudStreamInFlight) {
+    document.getElementById("liveA").textContent = (s.active_reply_partial && isActiveTurn)
+      ? (s.active_reply_partial + und)
+      : (s.last_reply ? s.last_reply
+        : ((ovHeard && !isActiveTurn && dm !== "METRICS_ONLY") ? `（安静待命中，喊「${wakeShown}」我再回应）`
+          : ((isPending || isActiveTurn) ? "（正在查找相关记录…）"
+            : (dm === "METRICS_ONLY" ? "（隐私模式下已隐藏详细记录）" : `${agName}已就绪，随时为您服务。`))));
+  }
 
   const refCount = s.last_routed_slots || 0;
   document.getElementById("liveMeta").textContent =
@@ -427,17 +430,130 @@ async function quickAsk(txt) {
   await sendText();
 }
 
+async function streamAskSSE(queryText, opts = {}) {
+  if (hudStreamAbortCtrl) {
+    try { hudStreamAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  hudStreamAbortCtrl = ctrl;
+  const myEpoch = dxEpoch;
+  const dm = (liveState && liveState.disclosure_mode) || "METRICS_ONLY";
+  const canShowText = (dm !== "METRICS_ONLY") && !(liveState && liveState.private_session);
+  if (!dxPlayCtx || dxPlayCtx.state === "closed") {
+    dxPlayCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+  }
+  if (dxPlayCtx.state === "suspended") {
+    try { await dxPlayCtx.resume(); } catch (_) {}
+  }
+
+  if (canShowText) {
+    document.getElementById("liveQ").textContent = `问：${queryText}`;
+    document.getElementById("liveA").textContent = "…";
+  }
+  hudStreamInFlight = true;
+  let nextAudioTime = 0, startedAudio = false;
+  let finalReply = "", wakeGated = false, interrupted = false;
+
+  const enqueueBase64Pcm24k = (b64) => {
+    if (!b64 || myEpoch !== dxEpoch || !dxPlayCtx) return;
+    const bin = atob(b64);
+    const nSamp = Math.floor(bin.length / 2);
+    if (nSamp <= 0) return;
+    const bytes = new Uint8Array(nSamp * 2);
+    for (let i = 0; i < nSamp * 2; i++) bytes[i] = bin.charCodeAt(i);
+    const dv = new DataView(bytes.buffer);
+    const f32 = new Float32Array(nSamp);
+    for (let i = 0; i < nSamp; i++) f32[i] = dv.getInt16(i * 2, true) / 32768.0;
+
+    if (!startedAudio) {
+      nextAudioTime = dxPlayCtx.currentTime + 0.04;
+      startedAudio = true;
+    }
+    const abuf = dxPlayCtx.createBuffer(1, f32.length, 24000);
+    abuf.getChannelData(0).set(f32);
+    const bsrc = dxPlayCtx.createBufferSource();
+    bsrc.buffer = abuf;
+    bsrc.connect(dxPlayCtx.destination);
+    const startAt = Math.max(dxPlayCtx.currentTime, nextAudioTime);
+    bsrc.start(startAt);
+    nextAudioTime = startAt + abuf.duration;
+    dxActiveSrcs.push(bsrc);
+    bsrc.onended = () => { dxActiveSrcs = dxActiveSrcs.filter(x => x !== bsrc); };
+  };
+
+  try {
+    const r = await fetch("/v1/ask_stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        text: queryText,
+        speak: opts.speak !== false,
+        stream_audio: opts.speak !== false,
+        bypass_wake: opts.bypassWake !== false,
+        max_tokens: opts.maxTokens || 160,
+        voice: document.getElementById("spkSelect").value || undefined,
+        source: opts.source || "hud_console"
+      })
+    });
+    if (!r.ok || !r.body) return { reply: "", wakeGated: false, interrupted: false };
+    const reader = r.body.getReader();
+    const dec = new TextDecoder("utf-8");
+    let sseBuf = "";
+
+    while (true) {
+      if (myEpoch !== dxEpoch) {
+        interrupted = true;
+        try { await reader.cancel(); } catch (_) {}
+        break;
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = sseBuf.indexOf("\n\n")) !== -1) {
+        const block = sseBuf.slice(0, idx);
+        sseBuf = sseBuf.slice(idx + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          let ev = null;
+          try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+          if (!ev) continue;
+          if (ev.type === "delta") {
+            finalReply = ev.partial || (finalReply + (ev.delta || ""));
+            if (canShowText && finalReply) {
+              document.getElementById("liveA").textContent = finalReply;
+            }
+          } else if (ev.type === "audio" && ev.pcm_s16le_b64) {
+            enqueueBase64Pcm24k(ev.pcm_s16le_b64);
+          } else if (ev.type === "done") {
+            wakeGated = !!ev.wake_gated;
+            if (ev.answer) finalReply = ev.answer;
+            if (canShowText && !wakeGated && finalReply) {
+              document.getElementById("liveA").textContent = finalReply;
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") interrupted = true;
+  } finally {
+    if (hudStreamAbortCtrl === ctrl) {
+      hudStreamAbortCtrl = null;
+      hudStreamInFlight = false;
+    }
+    pollStatus();
+  }
+  return { reply: finalReply, wakeGated, interrupted };
+}
+
 async function sendText() {
   const inp = document.getElementById("cmdInput");
   const txt = inp.value.trim();
   if (!txt) return;
   inp.value = "";
-  await fetch("/api/ask_text", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: txt, speak: true, bypass_wake: true, source: "hud_console" })
-  });
-  pollStatus();
+  await streamAskSSE(txt, { speak: true, bypassWake: true, maxTokens: 192, source: "hud_console" });
 }
 
 document.getElementById("sendBtn").onclick = sendText;
@@ -446,7 +562,7 @@ document.getElementById("cmdInput").addEventListener("keydown", e => {
 });
 
 document.getElementById("stopBtn").onclick = async () => {
-  await fetch("/v1/audio/interrupt", { method: "POST" });
+  stopAllBrowserAudio();
   pollStatus();
 };
 
@@ -602,6 +718,11 @@ let dxHistory = [], dxPlayCtx = null, dxActiveSrcs = [], dxEpoch = 0;
 
 function stopAllBrowserAudio() {
   dxEpoch++;
+  if (hudStreamAbortCtrl) {
+    try { hudStreamAbortCtrl.abort(); } catch (_) {}
+    hudStreamAbortCtrl = null;
+    hudStreamInFlight = false;
+  }
   for (const src of dxActiveSrcs) { try { src.stop(0); } catch (e) {} }
   dxActiveSrcs = [];
   fetch("/v1/audio/interrupt", { method: "POST" }).catch(() => {});
@@ -709,86 +830,20 @@ async function runDuplexTurn(chunks, myEpoch) {
   dxHistory.push({ role: "user", content: txt });
   if (dxHistory.length > 16) dxHistory.shift();
 
-  const rChat = await fetch("/v1/chat/completions", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ messages: dxHistory, max_tokens: 384 })
+  const out = await streamAskSSE(txt, {
+    speak: true,
+    bypassWake: false,
+    maxTokens: 160,
+    source: "hud_duplex"
   });
-  const jChat = await rChat.json();
-  if (jChat.wake_gated) {
+  if (out.wakeGated || !out.reply) {
     dxHistory.pop();
     return;
   }
-  const reply = ((((jChat.choices || [])[0] || {}).message || {}).content || "").trim();
-  if (!reply) { dxHistory.pop(); return; }
-  if (myEpoch !== dxEpoch) {
-    dxHistory.push({ role: "assistant", content: reply + "（未播报即被用户打断）" });
-    return;
-  }
-
-  // Stream chunked 24kHz S16_LE PCM via WebAudio with jitter pre-buffering
-  const rTts = await fetch("/v1/audio/speech", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ input: reply, voice: document.getElementById("spkSelect").value })
+  dxHistory.push({
+    role: "assistant",
+    content: out.interrupted ? (out.reply + "（播报途中被用户打断）") : out.reply
   });
-  if (!rTts.ok || !rTts.body) {
-    dxHistory.push({ role: "assistant", content: reply });
-    setOrbState("STANDBY", "语音播报未就绪（文本已回复）");
-    return;
-  }
-  const reader = rTts.body.getReader();
-  let nextTime = 0;
-  let leftover = new Uint8Array(0);
-  let pendingSamples = [];
-  let pendingCount = 0;
-  let startedPlay = false;
-  const kPrebufferSamples = 24000 * 1.25;
-  let interrupted = false;
-
-  const flushPendingToWebAudio = () => {
-    if (pendingSamples.length === 0) return;
-    if (!startedPlay) {
-      nextTime = dxPlayCtx.currentTime + 0.08;
-      startedPlay = true;
-    }
-    while (pendingSamples.length > 0) {
-      const f32 = pendingSamples.shift();
-      const abuf = dxPlayCtx.createBuffer(1, f32.length, 24000);
-      abuf.getChannelData(0).set(f32);
-      const bsrc = dxPlayCtx.createBufferSource();
-      bsrc.buffer = abuf;
-      bsrc.connect(dxPlayCtx.destination);
-      const startAt = Math.max(dxPlayCtx.currentTime, nextTime);
-      bsrc.start(startAt);
-      nextTime = startAt + abuf.duration;
-      dxActiveSrcs.push(bsrc);
-      bsrc.onended = () => { dxActiveSrcs = dxActiveSrcs.filter(x => x !== bsrc); };
-    }
-    pendingCount = 0;
-  };
-
-  while (true) {
-    if (myEpoch !== dxEpoch) { interrupted = true; try { reader.cancel(); } catch(e){} break; }
-    const { value, done } = await reader.read();
-    if (done) {
-      if (!interrupted) flushPendingToWebAudio();
-      break;
-    }
-    let merged = new Uint8Array(leftover.length + value.length);
-    merged.set(leftover, 0); merged.set(value, leftover.length);
-    const nSamp = Math.floor(merged.length / 2);
-    leftover = merged.slice(nSamp * 2);
-    if (nSamp > 0) {
-      const i16 = new Int16Array(merged.buffer, merged.byteOffset, nSamp);
-      const f32 = new Float32Array(nSamp);
-      for (let i = 0; i < nSamp; i++) f32[i] = i16[i] / 32768.0;
-      pendingSamples.push(f32);
-      pendingCount += nSamp;
-      if (startedPlay || pendingCount >= kPrebufferSamples) {
-        flushPendingToWebAudio();
-      }
-    }
-  }
-  dxHistory.push({ role: "assistant", content: interrupted ? (reply + "（播报途中被用户打断）") : reply });
 }
 
 // 60fps Holographic Sonic Orb

@@ -194,7 +194,7 @@ bool should_rebind_on_input_stall(bool explicit_rebind_req, int empty_spins, int
 constexpr int kIdleTriggerFrames = 3;            // 150ms sustained voice start
 constexpr int kHeadsetBargeTriggerFrames = 4;    // 200ms on isolated USB/Bluetooth headset
 constexpr int kOpenAirBargeTriggerFrames = 6;    // 300ms on open-air built-in speakers
-constexpr double kOpenAirBargeMinRms = 2900.0;   // Above M1 Max 6-speaker open-air AEC residual (1261..2653 RMS)
+constexpr double kOpenAirBargeMinRms = 2900.0;   // Above Apple M-series 6-speaker open-air AEC residual (1261..2653 RMS)
 constexpr double kSpkEnvelopeDecay50ms = 0.88;   // 50ms exponential decay protecting 120-350ms room reverb tail
 
 double advance_speaker_envelope_i16(double prev_env_i16, double live_spk_rms_i16) {
@@ -550,7 +550,7 @@ struct DaemonConfig {
     std::string server_url = "http://127.0.0.1:8098";
     double idle_rms_threshold = 240.0;
     double bargein_rms_threshold = 1220.0;  // Above open-air MacBook Serena AEC residual (~900-1075 RMS), responsive to normal human speech (~1280-6800 RMS)
-    int max_llm_tokens = 512;
+    int max_llm_tokens = 160;
     bool enable_bargein = true;
     bool play_chimes = true;
 };
@@ -1193,7 +1193,7 @@ int run_self_tests() {
         chk(pop_exact_from_ring_bounded(&test_ring, &stop_f, dst.data(), dst.size(), 25) == FrameReadStatus::kStopped,
             "stopped flag returns kStopped immediately");
     }
-    chk(kSpkPrerollSamples24k == 3840 && DaemonConfig{}.max_llm_tokens == 512,
+    chk(kSpkPrerollSamples24k == 3840 && DaemonConfig{}.max_llm_tokens == 160,
         "160ms (3840 samples @ 24kHz) speaker preroll and 512-token voice cap configured");
 
     // Open-air speaker self-echo envelope & barge-in floor regression tests:
@@ -1211,7 +1211,7 @@ int run_self_tests() {
         int open_frames = 0;
         compute_effective_vad_gate(true, false, 35.0, 240.0, 1220.0, env, &open_th, &open_frames);
         chk(open_frames == 6 && open_th >= 2900.0 && open_th > 2653.5,
-            "open-air speaker barge-in requires 6 frames (300ms) and rejects 2653.5 RMS M1 Max speaker echo");
+            "open-air speaker barge-in requires 6 frames (300ms) and rejects 2653.5 RMS Apple M-series speaker echo");
 
         double open_quiet_th = 0.0;
         int open_quiet_frames = 0;

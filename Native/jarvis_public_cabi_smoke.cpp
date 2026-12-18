@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    (void)chronos_learn_set_capsule_format_v2(session, 3); // structured anti-bleed format=3
+    (void)chronos_learn_set_capsule_format_v2(session, 3); // structured Relevant Memory Context format=3
 
     ChronosLearnIngestReceipt r_owner{};
     r_owner.struct_size = sizeof(r_owner);
@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
 
     const std::string cap_str(capsule);
     if (rr.routed_slot_count < 1 || cap_str.find("6382") == std::string::npos || cap_str.find("0000") != std::string::npos) {
-        std::fprintf(stderr, "[FAIL] Unexpected capsule readout (slots=%d): %s\n", rr.routed_slot_count, capsule);
+        std::fprintf(stderr, "[FAIL] Unexpected memory context readout (slots=%d): %s\n", rr.routed_slot_count, capsule);
         chronos_learn_session_destroy(session);
         return 1;
     }

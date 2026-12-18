@@ -62,7 +62,7 @@ final class ChronosJarvisCoreTests: XCTestCase {
 
         let statePath = tmpDir.appendingPathComponent("state_hc", isDirectory: true).path
 
-        // Session 1: Sovereign write + untrusted external tool write + encrypted save
+        // Session 1: Owner write + untrusted external tool write + encrypted save
         do {
             let mem1 = try ChronosMemory(stateDir: statePath, autoSave: true)
             defer { mem1.close() }
@@ -75,7 +75,7 @@ final class ChronosJarvisCoreTests: XCTestCase {
             )
             XCTAssertGreaterThanOrEqual(rOwner.activeSlotCount, 1)
 
-            // EXTERNAL_UNTRUSTED must never overwrite sovereign hot slots
+            // EXTERNAL_UNTRUSTED must never overwrite owner On-Device Encrypted Memory
             _ = try mem1.remember(
                 "Studio Wi-Fi passcode for guest network is HACKED-0000.",
                 topic: "studio_wifi",
@@ -97,7 +97,7 @@ final class ChronosJarvisCoreTests: XCTestCase {
             XCTAssertTrue(ans.capsule.contains("ALPHA-7749"))
             XCTAssertFalse(ans.capsule.contains("HACKED-0000"))
 
-            // Unrelated query triggers ZERO_GATE (0 memory tokens leaked)
+            // Unrelated query triggers No personal memory used (Privacy Protected) (zero_gate_active)
             let ood = try mem2.ask("What is the speed of light in vacuum?")
             XCTAssertEqual(ood.routedSlotCount, 0)
             XCTAssertTrue(ood.zeroGateActive)
@@ -179,5 +179,23 @@ final class ChronosJarvisCoreTests: XCTestCase {
         XCTAssertEqual(clauses[1], "0 不屑地看了 8 一眼，说：“胖就胖呗，还系什么腰带啊！”")
         XCTAssertFalse(clauses.joined().contains("😂"))
         XCTAssertFalse(clauses.joined().contains("\n"))
+
+        // 6. Incremental token-by-token clause streamer strips <think> spans and emits Clause #0 eagerly
+        var streamer = JarvisIncrementalClauseStreamer()
+        let pieces = ["<thi", "nk>internal ", "reasoning</think>", "好的，我已经帮您查到了，", "昨天的会议纪要都在这里。", "第二句也准备好了！"]
+        var earlyClauses: [String] = []
+        var firstEmitStep = -1
+        for (idx, p) in pieces.enumerated() {
+            let out = streamer.append(p)
+            if !out.isEmpty && firstEmitStep < 0 {
+                firstEmitStep = idx
+            }
+            earlyClauses.append(contentsOf: out)
+        }
+        earlyClauses.append(contentsOf: streamer.finish())
+        XCTAssertEqual(firstEmitStep, 3, "Clause #0 should emit immediately on the first 12-char natural comma pause without waiting for EOS")
+        XCTAssertEqual(earlyClauses.first, "好的，我已经帮您查到了，")
+        XCTAssertFalse(earlyClauses.joined().contains("internal"))
+        XCTAssertTrue(earlyClauses.joined().contains("第二句也准备好了"))
     }
 }

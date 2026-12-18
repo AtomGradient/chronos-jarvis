@@ -121,6 +121,7 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
             }
             var one: Int32 = 1
             _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleClient(fd: cfd)
             }
@@ -233,6 +234,26 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
     private static func writeJSON(fd: Int32, status: Int = 200, object: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         writeHTTPResponse(fd: fd, status: status, statusText: status == 200 ? "OK" : "Error", body: data)
+    }
+
+    private static func writeSSEEvent(fd: Int32, object: [String: Any]) -> Bool {
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: object),
+              let jsonStr = String(data: jsonData, encoding: .utf8),
+              let packet = "data: \(jsonStr)\n\n".data(using: .utf8) else {
+            return false
+        }
+        return sendAll(fd: fd, data: packet)
+    }
+
+    private static func writeHTTPChunk(fd: Int32, payload: Data) -> Bool {
+        if payload.isEmpty { return true }
+        guard let pre = String(format: "%x\r\n", payload.count).data(using: .utf8),
+              let post = "\r\n".data(using: .utf8) else {
+            return false
+        }
+        return sendAll(fd: fd, data: pre)
+            && sendAll(fd: fd, data: payload)
+            && sendAll(fd: fd, data: post)
     }
 
     private func handleClient(fd: Int32) {
@@ -372,6 +393,95 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                 Self.writeJSON(fd: fd, status: 500, object: ["ok": false, "error": error.localizedDescription])
             }
 
+        case ("POST", "/v1/ask_stream"), ("POST", "/api/ask_stream"):
+            let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+            guard let text = obj["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                Self.writeJSON(fd: fd, status: 400, object: ["ok": false, "error": "Missing non-empty 'text'"])
+                return
+            }
+            let bypassWake = (obj["bypass_wake"] as? Bool) ?? true
+            let source = (obj["source"] as? String) ?? "ask_stream"
+            let learnFlag = (obj["remember"] as? Bool) ?? false
+            let streamAudio = ((obj["stream_audio"] as? Bool) ?? ((obj["speak"] as? Bool) ?? false)) && (engine.tts != nil)
+            let voice = obj["voice"] as? String
+            let maxTok = (obj["max_tokens"] as? NSNumber)?.int32Value
+
+            let sseHdr = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "X-Accel-Buffering: no\r\n"
+                + "Access-Control-Allow-Origin: *\r\n"
+                + "Connection: close\r\n\r\n"
+            guard let hdrData = sseHdr.data(using: .utf8), Self.sendAll(fd: fd, data: hdrData) else { return }
+
+            var partialText = ""
+            do {
+                let turn: JarvisTurnReport
+                if streamAudio {
+                    turn = try engine.askStreamingSpeech(
+                        text,
+                        bypassWake: bypassWake,
+                        source: source,
+                        learnDeclarativeUpdate: learnFlag,
+                        maxNewTokens: maxTok,
+                        voice: voice,
+                        onTextToken: { piece in
+                            partialText += piece
+                            let cleanPartial = JarvisWakeParser.cleanSpokenReply(partialText)
+                            return Self.writeSSEEvent(fd: fd, object: [
+                                "type": "delta",
+                                "delta": piece,
+                                "partial": cleanPartial.isEmpty ? partialText : cleanPartial,
+                            ])
+                        },
+                        onSpeechStart: { true },
+                        onAudioChunkInt16: { pcmChunk in
+                            if pcmChunk.isEmpty { return true }
+                            return Self.writeSSEEvent(fd: fd, object: [
+                                "type": "audio",
+                                "sample_rate": 24000,
+                                "pcm_s16le_b64": pcmChunk.base64EncodedString(),
+                            ])
+                        }
+                    )
+                } else {
+                    let effectiveTok = maxTok ?? engine.config.maxNewTokens
+                    turn = try engine.ask(
+                        text,
+                        bypassWake: bypassWake,
+                        source: source,
+                        learnDeclarativeUpdate: learnFlag,
+                        maxNewTokens: effectiveTok,
+                        onToken: { piece in
+                            partialText += piece
+                            let cleanPartial = JarvisWakeParser.cleanSpokenReply(partialText)
+                            return Self.writeSSEEvent(fd: fd, object: [
+                                "type": "delta",
+                                "delta": piece,
+                                "partial": cleanPartial.isEmpty ? partialText : cleanPartial,
+                            ])
+                        }
+                    )
+                }
+                _ = Self.writeSSEEvent(fd: fd, object: [
+                    "type": "done",
+                    "ok": true,
+                    "query": turn.query,
+                    "answer": turn.cleanAnswer,
+                    "routed_slot_count": turn.routedSlotCount,
+                    "zero_gate_active": turn.zeroGateActive,
+                    "wake_gated": turn.wakeGated,
+                    "decode_tokens_per_sec": turn.decodeTokensPerSec,
+                    "total_ms": turn.totalMs,
+                ])
+            } catch {
+                _ = Self.writeSSEEvent(fd: fd, object: [
+                    "type": "error",
+                    "ok": false,
+                    "error": error.localizedDescription,
+                ])
+            }
+
         case ("POST", "/v1/chat/completions"):
             let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
             let msgs = (obj["messages"] as? [[String: Any]]) ?? []
@@ -461,53 +571,76 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                 Self.writeJSON(fd: fd, status: 400, object: ["error": "Missing 'input'"])
                 return
             }
+            guard engine.tts != nil else {
+                Self.writeJSON(fd: fd, status: 503, object: ["error": "TTS model not loaded"])
+                return
+            }
+            let chunkHdr = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/octet-stream\r\n"
+                + "Transfer-Encoding: chunked\r\n"
+                + "Access-Control-Allow-Origin: *\r\n"
+                + "Connection: close\r\n\r\n"
+            guard let hdrData = chunkHdr.data(using: .utf8), Self.sendAll(fd: fd, data: hdrData) else { return }
+            let turnEpoch = engine.currentEpoch()
             do {
-                let pcmBytes = try engine.synthesizePCM24kInt16(text: input, voice: voice)
-                Self.writeHTTPResponse(fd: fd, status: 200, contentType: "application/octet-stream", body: pcmBytes)
+                _ = try engine.synthesizePCM24kInt16(text: input, voice: voice) { pcmChunk in
+                    if self.engine.currentEpoch() != turnEpoch { return false }
+                    return Self.writeHTTPChunk(fd: fd, payload: pcmChunk)
+                }
             } catch {
-                Self.writeJSON(fd: fd, status: 503, object: ["error": error.localizedDescription])
+                fputs("[ChronosJarvisDaemon] /v1/audio/speech stream error: \(error.localizedDescription)\n", stderr)
+            }
+            if let eof = "0\r\n\r\n".data(using: .utf8) {
+                _ = Self.sendAll(fd: fd, data: eof)
             }
 
         case ("POST", "/v1/voice/turn_stream"):
             let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
             let transcript = (obj["transcript"] as? String) ?? ""
             let maxTok = (obj["max_tokens"] as? NSNumber)?.int32Value
-            guard !transcript.isEmpty else {
+            guard !transcript.isEmpty, engine.tts != nil else {
                 Self.writeHTTPResponse(fd: fd, status: 204, statusText: "No Content", body: Data())
                 return
             }
-            do {
-                let turn = try engine.ask(transcript, bypassWake: false, source: "vpio_bargein", maxNewTokens: maxTok)
-                if turn.wakeGated || turn.cleanAnswer.isEmpty {
-                    Self.writeHTTPResponse(fd: fd, status: 204, statusText: "No Content", body: Data())
-                    return
-                }
-                guard engine.tts != nil else {
-                    Self.writeHTTPResponse(fd: fd, status: 204, statusText: "No Content", body: Data())
-                    return
-                }
+            var headersSent = false
+            let sendChunkHeadersOnce: () -> Bool = {
+                if headersSent { return true }
                 let chunkHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                guard let hdrData = chunkHdr.data(using: .utf8), Self.sendAll(fd: fd, data: hdrData) else { return }
-                let turnEpoch = engine.currentEpoch()
-                do {
-                    _ = try engine.synthesizePCM24kInt16(text: turn.cleanAnswer) { pcmChunk in
-                        if self.engine.currentEpoch() != turnEpoch { return false }
-                        if pcmChunk.isEmpty { return true }
-                        let hexLen = String(format: "%x\r\n", pcmChunk.count)
-                        guard let pre = hexLen.data(using: .utf8),
-                              let post = "\r\n".data(using: .utf8) else { return false }
-                        return Self.sendAll(fd: fd, data: pre)
-                            && Self.sendAll(fd: fd, data: pcmChunk)
-                            && Self.sendAll(fd: fd, data: post)
-                    }
-                } catch {
-                    fputs("[ChronosJarvisDaemon] turn_stream TTS clause error: \(error.localizedDescription)\n", stderr)
+                guard let hdrData = chunkHdr.data(using: .utf8), Self.sendAll(fd: fd, data: hdrData) else {
+                    return false
                 }
-                if let eof = "0\r\n\r\n".data(using: .utf8) {
-                    _ = Self.sendAll(fd: fd, data: eof)
+                headersSent = true
+                return true
+            }
+            do {
+                let turn = try engine.askStreamingSpeech(
+                    transcript,
+                    bypassWake: false,
+                    source: "vpio_bargein",
+                    maxNewTokens: maxTok,
+                    onSpeechStart: sendChunkHeadersOnce,
+                    onAudioChunkInt16: { pcmChunk in
+                        if !headersSent && !sendChunkHeadersOnce() { return false }
+                        return Self.writeHTTPChunk(fd: fd, payload: pcmChunk)
+                    }
+                )
+                if headersSent {
+                    if let eof = "0\r\n\r\n".data(using: .utf8) {
+                        _ = Self.sendAll(fd: fd, data: eof)
+                    }
+                } else if turn.wakeGated || turn.cleanAnswer.isEmpty {
+                    Self.writeHTTPResponse(fd: fd, status: 204, statusText: "No Content", body: Data())
+                } else {
+                    Self.writeHTTPResponse(fd: fd, status: 204, statusText: "No Content", body: Data())
                 }
             } catch {
-                Self.writeHTTPResponse(fd: fd, status: 500, statusText: "Internal Server Error", body: Data())
+                if headersSent {
+                    if let eof = "0\r\n\r\n".data(using: .utf8) {
+                        _ = Self.sendAll(fd: fd, data: eof)
+                    }
+                } else {
+                    Self.writeHTTPResponse(fd: fd, status: 500, statusText: "Internal Server Error", body: Data())
+                }
             }
 
         case ("POST", "/idle_consolidate"):

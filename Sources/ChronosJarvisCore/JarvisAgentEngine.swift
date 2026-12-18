@@ -10,8 +10,12 @@ import ChronosLearnKit
 import Foundation
 
 public struct JarvisEngineConfig: Sendable {
+    public static let defaultPlainSpokenSystemPrompt =
+        "不允许输出任何 Markdown 格式（禁止使用星号、井号、反引号、代码块、破折号列表或数字编号列表）和任何 Emoji 表情符号，只使用自然简练的纯文本口语回答。"
+
     public var agentName: String
     public var wakeWord: String
+    public var systemPrompt: String
     public var modelIdOrPath: String
     public var vlmModelIdOrPath: String?
     public var asrModelIdOrPath: String?
@@ -31,6 +35,7 @@ public struct JarvisEngineConfig: Sendable {
     public init(
         agentName: String = "贾维斯",
         wakeWord: String = "贾维斯,jarvis",
+        systemPrompt: String = Self.defaultPlainSpokenSystemPrompt,
         modelIdOrPath: String = ChronosModelLoader.defaultLLMModelId,
         vlmModelIdOrPath: String? = nil,
         asrModelIdOrPath: String? = nil,
@@ -49,6 +54,7 @@ public struct JarvisEngineConfig: Sendable {
     ) {
         self.agentName = agentName
         self.wakeWord = wakeWord
+        self.systemPrompt = systemPrompt
         self.modelIdOrPath = modelIdOrPath
         self.vlmModelIdOrPath = vlmModelIdOrPath
         self.asrModelIdOrPath = asrModelIdOrPath
@@ -722,6 +728,113 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
     }
 
+    /// Routes `query` against `ChronosLearnSession` using the unmodified user query (preserving exact manifold
+    /// retrieval and privacy gating), then invokes `ChronosInferSession` with `config.systemPrompt` enforcing
+    /// pure plain-text spoken output (no Markdown, no Emoji).
+    private func askBrainWithSystemPromptUnderComputeLock(
+        _ query: String,
+        maxNewTokens: Int32,
+        onToken: ((Int32, Int32, String) -> Bool)?
+    ) throws -> (
+        text: String,
+        capsule: String,
+        routedSlotCount: Int32,
+        zeroGateActive: Bool,
+        splitPrefillUsed: Bool,
+        planeDegraded: Bool,
+        dualHiddenCallCount: UInt64,
+        inferOutput: ChronosInferOutput
+    ) {
+        let tap = try? brain.infer.captureDualHiddenSequence(
+            text: query,
+            includeNll: false,
+            includeHashes: true,
+            retainState: false
+        )
+        let routed = try brain.learn.routeReadoutV2(
+            query: query,
+            options: ChronosLearnRouteOptions(
+                routeMode: .auto,
+                maxSlots: 4,
+                neighborHops: 1,
+                dHidden: tap?.hiddenSize ?? 0,
+                queryNTok: tap?.packedLearnNTok ?? 0,
+                queryE0Hidden: tap?.e0,
+                queryHmHidden: tap?.hm
+            ),
+            includeCleanChat: false,
+            maxSlotsOut: 4
+        )
+        let zeroGate = (routed.routedSlotCount == 0)
+        let activeCapsule: String? = zeroGate ? nil : routed.capsule
+
+        stateLock.lock()
+        let curName = self.agentName
+        stateLock.unlock()
+        let sysRule = config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let framedQuestion: String
+        if sysRule.isEmpty {
+            framedQuestion = query
+        } else {
+            framedQuestion = "你是\(curName)。系统提示词：\(sysRule)\n用户：\(query)"
+        }
+
+        let inferOut = try brain.infer.answer(
+            question: framedQuestion,
+            routedCapsule: activeCapsule,
+            maxNewTokens: maxNewTokens,
+            allowMemoReuse: false,
+            onToken: onToken
+        )
+        return (
+            text: inferOut.text,
+            capsule: activeCapsule ?? "",
+            routedSlotCount: routed.routedSlotCount,
+            zeroGateActive: zeroGate,
+            splitPrefillUsed: false,
+            planeDegraded: tap == nil,
+            dualHiddenCallCount: brain.dualHiddenCallCount,
+            inferOutput: inferOut
+        )
+    }
+
+    /// Asynchronously ingests a completed non-private conversational turn into On-Device Encrypted Memory
+    /// (`PASSIVE_OBSERVE`) AFTER audio/text delivery finishes so continual learning adds 0 ms to TTFA.
+    private func schedulePassiveDialogueLearningIfEligible(
+        query: String,
+        reply: String,
+        source: String,
+        alreadyLearnedExplicitly: Bool
+    ) {
+        guard !alreadyLearnedExplicitly else { return }
+        let trimmedQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedA = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedQ.count >= 4, !trimmedA.isEmpty else { return }
+        stateLock.lock()
+        let isPriv = self.privateSession
+        let curName = self.agentName
+        let closed = self.isClosed
+        stateLock.unlock()
+        guard !isPriv, !closed else { return }
+
+        let conciseReply = trimmedA.count > 220 ? String(trimmedA.prefix(220)) + "…" : trimmedA
+        let episodeText = "对话记录｜用户：\(trimmedQ)｜\(curName)：\(conciseReply)"
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let skipNow = self.isClosed || self.privateSession
+            self.stateLock.unlock()
+            if skipNow { return }
+            _ = try? self.remember(
+                episodeText,
+                topic: "dialogue",
+                source: source,
+                sourceKind: .passiveObserve
+            )
+        }
+    }
+
     /// Full conversational or programmatic turn with optional wake-word gating, memory routing, and privacy protection on unrelated queries.
     public func ask(
         _ rawText: String,
@@ -814,9 +927,18 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
 
         let tokenLimit = maxNewTokens ?? config.maxNewTokens
-        let ans: ChronosBrainAnswer
+        let ans: (
+            text: String,
+            capsule: String,
+            routedSlotCount: Int32,
+            zeroGateActive: Bool,
+            splitPrefillUsed: Bool,
+            planeDegraded: Bool,
+            dualHiddenCallCount: UInt64,
+            inferOutput: ChronosInferOutput
+        )
         do {
-            ans = try brain.ask(
+            ans = try askBrainWithSystemPromptUnderComputeLock(
                 effectiveQuery,
                 maxNewTokens: tokenLimit,
                 onToken: { [weak self] _, _, piece in
@@ -875,6 +997,16 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             history.removeLast(history.count - 24)
         }
         stateLock.unlock()
+
+        let interactiveSources: Set<String> = ["vpio_bargein", "ask_stream", "menubar_text", "hud_console", "hud_duplex", "ptt_audio", "api_ask"]
+        if interactiveSources.contains(source) {
+            schedulePassiveDialogueLearningIfEligible(
+                query: effectiveQuery,
+                reply: displayReply,
+                source: source,
+                alreadyLearnedExplicitly: learnDeclarativeUpdate
+            )
+        }
 
         return JarvisTurnReport(
             query: effectiveQuery,
@@ -1214,9 +1346,18 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             return keepGoing
         }
 
-        let ans: ChronosBrainAnswer
+        let ans: (
+            text: String,
+            capsule: String,
+            routedSlotCount: Int32,
+            zeroGateActive: Bool,
+            splitPrefillUsed: Bool,
+            planeDegraded: Bool,
+            dualHiddenCallCount: UInt64,
+            inferOutput: ChronosInferOutput
+        )
         do {
-            ans = try brain.ask(
+            ans = try askBrainWithSystemPromptUnderComputeLock(
                 effectiveQuery,
                 maxNewTokens: effectiveMaxTokens,
                 onToken: { [weak self] _, _, piece in
@@ -1327,6 +1468,15 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             history.removeLast(history.count - 24)
         }
         stateLock.unlock()
+
+        if !aborted && self.currentEpoch() == turnEpoch {
+            schedulePassiveDialogueLearningIfEligible(
+                query: effectiveQuery,
+                reply: displayReply,
+                source: source,
+                alreadyLearnedExplicitly: learnDeclarativeUpdate
+            )
+        }
 
         return JarvisTurnReport(
             query: effectiveQuery,

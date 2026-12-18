@@ -394,9 +394,11 @@ public struct JarvisIncrementalClauseStreamer: Sendable {
         while !speechBuffer.isEmpty {
             let chars = Array(speechBuffer)
             var cutEnd: Int? = nil
-            let softMinPronounceable = (emittedClauseCount == 0) ? 8 : 22
-            let softMinTotalChars = (emittedClauseCount == 0) ? 10 : 28
-            let hardMinPronounceable = (emittedClauseCount == 0) ? 2 : 4
+            // ChronosTTSSession natively streams sub-sentence codec chunks with 160-sample cosine cross-fade,
+            // so prefer complete sentences (`。！？；.!?\n`) and only split at commas on long clauses (>=26 / >=64 chars).
+            let softMinPronounceable = (emittedClauseCount == 0) ? 20 : 48
+            let softMinTotalChars = (emittedClauseCount == 0) ? 26 : 64
+            let hardMinPronounceable = (emittedClauseCount == 0) ? 4 : 8
 
             var i = 0
             while i < chars.count {

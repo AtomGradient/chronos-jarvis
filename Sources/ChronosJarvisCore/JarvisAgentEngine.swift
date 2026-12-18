@@ -1037,80 +1037,163 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         var firstTokenAt: CFAbsoluteTime? = nil
         var firstAudioAt: CFAbsoluteTime? = nil
 
-        func streamClausesToTTS(_ clauses: [String]) -> Bool {
-            guard !clauses.isEmpty,
-                  let ttsSession = self.tts,
-                  let audioCb = onAudioChunkInt16 else {
-                return !aborted
-            }
-            for clause in clauses {
-                if self.currentEpoch() != turnEpoch {
-                    aborted = true
-                    return false
-                }
-                if !speechStarted {
-                    speechStarted = true
-                    if let startCb = onSpeechStart, !startCb() {
+        // Producer-Consumer decoupling: LLM keeps decoding at ~50 tok/s into `pendingClauses` while a dedicated
+        // TTS worker synthesizes queued sentences concurrently (ChronosInferKit coordinates fine-grained Metal bursts
+        // via SharedCmlxStreamMutex while Talker runs on AMX/CPU, eliminating inter-sentence ring-buffer underruns).
+        let queueCond = NSCondition()
+        var pendingClauses: [String] = []
+        var llmProducerDone = false
+        let ttsDoneSem = DispatchSemaphore(value: 0)
+        let hasTtsPipeline = (self.tts != nil && onAudioChunkInt16 != nil)
+
+        if let ttsSession = self.tts, let audioCb = onAudioChunkInt16 {
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                defer { ttsDoneSem.signal() }
+                guard let self = self else { return }
+                while true {
+                    queueCond.lock()
+                    while pendingClauses.isEmpty && !llmProducerDone && !aborted && self.currentEpoch() == turnEpoch {
+                        queueCond.wait(until: Date().addingTimeInterval(0.05))
+                    }
+                    if aborted || self.currentEpoch() != turnEpoch {
                         aborted = true
-                        return false
+                        pendingClauses.removeAll()
+                        queueCond.unlock()
+                        self.brain.infer.cancel()
+                        return
+                    }
+                    if pendingClauses.isEmpty && llmProducerDone {
+                        queueCond.unlock()
+                        return
+                    }
+                    // Coalesce up to ~80 chars if multiple sentences are already queued so intra-call cosine cross-fade spans smoothly.
+                    var batch = pendingClauses.removeFirst()
+                    while let nxt = pendingClauses.first, (batch.count + nxt.count) <= 80 {
+                        batch += nxt
+                        pendingClauses.removeFirst()
+                    }
+                    queueCond.unlock()
+
+                    if !speechStarted {
+                        speechStarted = true
+                        if let startCb = onSpeechStart, !startCb() {
+                            queueCond.lock()
+                            aborted = true
+                            pendingClauses.removeAll()
+                            queueCond.broadcast()
+                            queueCond.unlock()
+                            self.brain.infer.cancel()
+                            return
+                        }
+                    }
+                    self.stateLock.lock()
+                    self.currentStatus = "SPEAKING"
+                    self.stateLock.unlock()
+                    do {
+                        let ok = try self.synthesizeSingleClauseUnderComputeLock(
+                            ttsSession: ttsSession,
+                            clause: batch,
+                            voiceId: resolvedVoice,
+                            turnEpoch: turnEpoch,
+                            firstAudioAt: &firstAudioAt,
+                            onChunkInt16: audioCb
+                        )
+                        if !ok {
+                            queueCond.lock()
+                            aborted = true
+                            pendingClauses.removeAll()
+                            queueCond.broadcast()
+                            queueCond.unlock()
+                            self.brain.infer.cancel()
+                            return
+                        }
+                    } catch {
+                        fputs("[ChronosJarvisDaemon] clause TTS error: \(error.localizedDescription)\n", stderr)
                     }
                 }
-                self.stateLock.lock()
-                self.currentStatus = "SPEAKING"
-                self.stateLock.unlock()
-                do {
-                    let ok = try self.synthesizeSingleClauseUnderComputeLock(
-                        ttsSession: ttsSession,
-                        clause: clause,
-                        voiceId: resolvedVoice,
-                        turnEpoch: turnEpoch,
-                        firstAudioAt: &firstAudioAt,
-                        onChunkInt16: audioCb
-                    )
-                    if !ok {
-                        aborted = true
-                        return false
-                    }
-                } catch {
-                    fputs("[ChronosJarvisDaemon] clause TTS error: \(error.localizedDescription)\n", stderr)
-                }
             }
+        }
+
+        func enqueueClausesForTTS(_ clauses: [String]) -> Bool {
+            guard hasTtsPipeline, !clauses.isEmpty else { return !aborted }
+            queueCond.lock()
+            defer { queueCond.unlock() }
+            if aborted || self.currentEpoch() != turnEpoch {
+                aborted = true
+                return false
+            }
+            pendingClauses.append(contentsOf: clauses)
+            queueCond.signal()
             return true
         }
 
-        let ans = try brain.ask(
-            effectiveQuery,
-            maxNewTokens: effectiveMaxTokens,
-            onToken: { [weak self] _, _, piece in
-                guard let self = self else { return false }
-                if self.currentEpoch() != turnEpoch {
-                    aborted = true
-                    return false
-                }
-                if firstTokenAt == nil && !piece.isEmpty {
-                    firstTokenAt = CFAbsoluteTimeGetCurrent()
-                }
-                self.stateLock.lock()
-                self.activeReplyPartial += piece
-                self.stateLock.unlock()
+        let ans: ChronosBrainAnswer
+        do {
+            ans = try brain.ask(
+                effectiveQuery,
+                maxNewTokens: effectiveMaxTokens,
+                onToken: { [weak self] _, _, piece in
+                    guard let self = self else { return false }
+                    if self.currentEpoch() != turnEpoch {
+                        queueCond.lock()
+                        aborted = true
+                        pendingClauses.removeAll()
+                        queueCond.broadcast()
+                        queueCond.unlock()
+                        return false
+                    }
+                    queueCond.lock()
+                    let alreadyAborted = aborted
+                    queueCond.unlock()
+                    if alreadyAborted { return false }
 
-                if let textCb = onTextToken, !textCb(piece) {
-                    aborted = true
-                    return false
+                    if firstTokenAt == nil && !piece.isEmpty {
+                        firstTokenAt = CFAbsoluteTimeGetCurrent()
+                    }
+                    self.stateLock.lock()
+                    self.activeReplyPartial += piece
+                    self.stateLock.unlock()
+
+                    if let textCb = onTextToken, !textCb(piece) {
+                        queueCond.lock()
+                        aborted = true
+                        pendingClauses.removeAll()
+                        queueCond.broadcast()
+                        queueCond.unlock()
+                        self.tts?.cancel()
+                        return false
+                    }
+                    let readyClauses = clauseStreamer.append(piece)
+                    if !readyClauses.isEmpty {
+                        return enqueueClausesForTTS(readyClauses)
+                    }
+                    return true
                 }
-                let readyClauses = clauseStreamer.append(piece)
-                if !readyClauses.isEmpty {
-                    return streamClausesToTTS(readyClauses)
-                }
-                return true
-            }
-        )
+            )
+        } catch {
+            queueCond.lock()
+            aborted = true
+            llmProducerDone = true
+            pendingClauses.removeAll()
+            queueCond.broadcast()
+            queueCond.unlock()
+            if hasTtsPipeline { ttsDoneSem.wait() }
+            throw error
+        }
 
         if !aborted && self.currentEpoch() == turnEpoch {
             let tailClauses = clauseStreamer.finish()
             if !tailClauses.isEmpty {
-                _ = streamClausesToTTS(tailClauses)
+                _ = enqueueClausesForTTS(tailClauses)
             }
+        }
+        queueCond.lock()
+        llmProducerDone = true
+        queueCond.broadcast()
+        queueCond.unlock()
+
+        if hasTtsPipeline {
+            ttsDoneSem.wait()
         }
 
         let clean = JarvisWakeParser.cleanSpokenReply(ans.text)

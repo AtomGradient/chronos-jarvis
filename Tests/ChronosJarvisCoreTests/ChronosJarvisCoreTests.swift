@@ -180,9 +180,9 @@ final class ChronosJarvisCoreTests: XCTestCase {
         XCTAssertFalse(clauses.joined().contains("😂"))
         XCTAssertFalse(clauses.joined().contains("\n"))
 
-        // 6. Incremental token-by-token clause streamer strips <think> spans and emits Clause #0 eagerly
+        // 6. Incremental token-by-token clause streamer strips <think> spans and emits complete sentences without choppy short-comma cuts
         var streamer = JarvisIncrementalClauseStreamer()
-        let pieces = ["<thi", "nk>internal ", "reasoning</think>", "好的，我已经帮您查到了，", "昨天的会议纪要都在这里。", "第二句也准备好了！"]
+        let pieces = ["<thi", "nk>internal ", "reasoning</think>", "好的，我已经帮您查到了", "昨天的会议纪要。", "第二句也准备好了！"]
         var earlyClauses: [String] = []
         var firstEmitStep = -1
         for (idx, p) in pieces.enumerated() {
@@ -193,8 +193,8 @@ final class ChronosJarvisCoreTests: XCTestCase {
             earlyClauses.append(contentsOf: out)
         }
         earlyClauses.append(contentsOf: streamer.finish())
-        XCTAssertEqual(firstEmitStep, 3, "Clause #0 should emit immediately on the first 12-char natural comma pause without waiting for EOS")
-        XCTAssertEqual(earlyClauses.first, "好的，我已经帮您查到了，")
+        XCTAssertEqual(firstEmitStep, 4, "Clause #0 should avoid chopping 2-char '好的，' and emit cleanly on the first full sentence before EOS")
+        XCTAssertEqual(earlyClauses.first, "好的，我已经帮您查到了昨天的会议纪要。")
         XCTAssertFalse(earlyClauses.joined().contains("internal"))
         XCTAssertTrue(earlyClauses.joined().contains("第二句也准备好了"))
     }

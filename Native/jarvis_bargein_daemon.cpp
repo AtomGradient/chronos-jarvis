@@ -142,7 +142,9 @@ bool is_plausible_voice_frame(double rms, int peak, int zc, double key_idle_sec,
     if (rms < trig_th) return false;
     if (zc < 4 || zc > 340) return false;
     const double crest = static_cast<double>(peak) / std::max(1.0, rms);
-    if (crest > 5.6) return false;
+    // Allow crisp plosive/fricative onset syllables ("停！", "等一下！") during active barge-in while rejecting sharp clicks in idle
+    const double max_crest = speaking_now ? 6.8 : 5.6;
+    if (crest > max_crest) return false;
     // If physical keyboard was pressed within the last 480ms, suppress mechanical clatter unless loud sustained voice
     if (!speaking_now && key_idle_sec >= 0.0 && key_idle_sec < 0.48) {
         if (rms < std::max(trig_th * 2.4, 720.0) || crest > 4.2) {
@@ -192,9 +194,9 @@ bool should_rebind_on_input_stall(bool explicit_rebind_req, int empty_spins, int
 }
 
 constexpr int kIdleTriggerFrames = 3;            // 150ms sustained voice start
-constexpr int kHeadsetBargeTriggerFrames = 4;    // 200ms on isolated USB/Bluetooth headset
-constexpr int kOpenAirBargeTriggerFrames = 6;    // 300ms on open-air built-in speakers
-constexpr double kOpenAirBargeMinRms = 2900.0;   // Above Apple M-series 6-speaker open-air AEC residual (1261..2653 RMS)
+constexpr int kHeadsetBargeTriggerFrames = 3;    // 150ms on isolated USB/Bluetooth headset
+constexpr int kOpenAirBargeTriggerFrames = 4;    // 200ms on open-air built-in speakers (responsive natural barge-in)
+constexpr double kOpenAirBargeMinRms = 1150.0;   // Above typical VPIO AEC residual (~750-1050 RMS), scales dynamically with speaker envelope
 constexpr double kSpkEnvelopeDecay50ms = 0.88;   // 50ms exponential decay protecting 120-350ms room reverb tail
 
 double advance_speaker_envelope_i16(double prev_env_i16, double live_spk_rms_i16) {
@@ -213,6 +215,8 @@ void compute_effective_vad_gate(
     double* trig_th_out,
     int* need_frames_out
 ) {
+    // Clamp transient startup bg_rms spikes when computing barge-in gate so VPIO turn-on pops never deafen barge-in
+    const double eff_barge_bg = std::min(bg_rms, 160.0);
     if (!speaking_now) {
         if (trig_th_out) *trig_th_out = std::max(bg_rms * 3.0, idle_rms_threshold);
         if (need_frames_out) *need_frames_out = kIdleTriggerFrames;
@@ -220,13 +224,16 @@ void compute_effective_vad_gate(
     }
     if (is_isolated_headset) {
         if (trig_th_out) {
-            *trig_th_out = std::max({bg_rms * 5.2, bargein_rms_threshold, spk_env_rms_i16 * 0.20});
+            *trig_th_out = std::max({eff_barge_bg * 4.0, bargein_rms_threshold * 0.75, spk_env_rms_i16 * 0.16});
         }
         if (need_frames_out) *need_frames_out = kHeadsetBargeTriggerFrames;
         return;
     }
     if (trig_th_out) {
-        *trig_th_out = std::max({bg_rms * 6.0, std::max(bargein_rms_threshold, kOpenAirBargeMinRms), spk_env_rms_i16 * 0.45});
+        // Dynamic proportional echo shield: raises threshold during loud syllable peaks (e.g. 8000 RMS -> 2400)
+        // and immediately relaxes to ~1150-1220 RMS on normal syllables/pauses so human speech (~1280-2500 RMS) barges in cleanly.
+        const double spk_shield = std::min(2450.0, spk_env_rms_i16 * 0.30);
+        *trig_th_out = std::max({eff_barge_bg * 4.5, std::max(bargein_rms_threshold, kOpenAirBargeMinRms), spk_shield});
     }
     if (need_frames_out) *need_frames_out = kOpenAirBargeTriggerFrames;
 }
@@ -1210,20 +1217,20 @@ int run_self_tests() {
         double open_th = 0.0;
         int open_frames = 0;
         compute_effective_vad_gate(true, false, 35.0, 240.0, 1220.0, env, &open_th, &open_frames);
-        chk(open_frames == 6 && open_th >= 2900.0 && open_th > 2653.5,
-            "open-air speaker barge-in requires 6 frames (300ms) and rejects 2653.5 RMS Apple M-series speaker echo");
+        chk(open_frames == 4 && open_th > 1800.0 && open_th <= 2450.0,
+            "open-air speaker barge-in scales dynamically with loud speaker envelope (4 frames = 200ms)");
 
         double open_quiet_th = 0.0;
         int open_quiet_frames = 0;
-        compute_effective_vad_gate(true, false, 35.0, 240.0, 1220.0, 0.0, &open_quiet_th, &open_quiet_frames);
-        chk(open_quiet_frames == 6 && std::fabs(open_quiet_th - 2900.0) < 1e-6,
-            "open-air speaker barge-in floor stays >= 2900.0 RMS even after envelope decays");
+        compute_effective_vad_gate(true, false, 320.0, 240.0, 1220.0, 0.0, &open_quiet_th, &open_quiet_frames);
+        chk(open_quiet_frames == 4 && std::fabs(open_quiet_th - 1220.0) < 1e-6,
+            "open-air speaker barge-in relaxes to 1220.0 RMS even if startup bg_rms spiked to 320.0");
 
         double hs_th = 0.0;
         int hs_frames = 0;
         compute_effective_vad_gate(true, true, 35.0, 240.0, 1220.0, 0.0, &hs_th, &hs_frames);
-        chk(hs_frames == 4 && std::fabs(hs_th - 1220.0) < 1e-6,
-            "isolated USB/Bluetooth headset keeps responsive 1220.0 RMS / 4-frame (200ms) barge-in");
+        chk(hs_frames == 3 && std::fabs(hs_th - 915.0) < 1e-6,
+            "isolated USB/Bluetooth headset keeps responsive 915.0 RMS / 3-frame (150ms) barge-in");
 
         double idle_th = 0.0;
         int idle_frames = 0;
@@ -1687,7 +1694,8 @@ int main(int argc, char** argv) {
     double bg_rms = 35.0;
     if (!cal.empty()) {
         std::sort(cal.begin(), cal.end());
-        bg_rms = std::max(15.0, std::min(cal[cal.size() / 2], 320.0));
+        // Use lower-quartile (25th percentile) frame so initial CoreAudio VPIO turn-on transients never pin bg_rms to 320.0
+        bg_rms = std::max(15.0, std::min(cal[cal.size() / 4], 160.0));
     } else if (!is_stop_requested(&rt)) {
         std::fprintf(stderr,
                      "[%s] [JARVIS-BARGEIN] Startup calibration received 0 mic frames within 2.2s (vpio=%d, in_dev=%u, out_dev=%u, cb=%llu, render_errs=%llu, last_osstatus=%d); defaulting bg_rms=35.0 and arming VPIO self-heal.\n",

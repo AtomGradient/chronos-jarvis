@@ -15,6 +15,24 @@ public struct JarvisWakeDecision: Sendable, Equatable {
     }
 }
 
+public struct JarvisActionCall: Sendable, Equatable {
+    public let tool: String
+    public let argumentsJSON: String
+
+    public init(tool: String, argumentsJSON: String) {
+        self.tool = tool
+        self.argumentsJSON = argumentsJSON
+    }
+
+    public func argumentsObject() -> [String: Any] {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return [:]
+        }
+        return obj
+    }
+}
+
 public enum JarvisWakeParser {
     private static let leadingFillers: [String] = [
         " ", "\t", "\r", "\n", ",", ".", "?", "!", ":", ";", "-",
@@ -122,8 +140,83 @@ public enum JarvisWakeParser {
         return JarvisWakeDecision(triggered: true, wakeOnly: false, cleanedTranscript: finalQ)
     }
 
+    /// Extracts structured `<action>{...}</action>` or `<tool_call>{...}</tool_call>` invocations
+    /// emitted outside hidden `<think>` / `<|channel>thought` blocks so the runtime can execute them,
+    /// feed `<observation>...</observation>` back into the model, and continue fulfilling remaining user intents.
+    public static func extractActionCalls(_ rawReply: String) -> [JarvisActionCall] {
+        var visible = rawReply
+        for (openTag, closeTag) in [("<think>", "</think>"), ("<|channel>thought", "<channel|>")] {
+            while let openRange = visible.range(of: openTag, options: [.caseInsensitive]) {
+                if let closeRange = visible.range(
+                    of: closeTag,
+                    options: [.caseInsensitive],
+                    range: openRange.upperBound..<visible.endIndex
+                ) {
+                    visible.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
+                } else {
+                    visible.removeSubrange(openRange.lowerBound..<visible.endIndex)
+                    break
+                }
+            }
+        }
+
+        var calls: [JarvisActionCall] = []
+        let actionTags: [(String, String)] = [("<action>", "</action>"), ("<tool_call>", "</tool_call>")]
+        var searchStart = visible.startIndex
+
+        while searchStart < visible.endIndex {
+            var earliest: (open: Range<String.Index>, closeTag: String)? = nil
+            for (openTag, closeTag) in actionTags {
+                if let r = visible.range(of: openTag, options: [.caseInsensitive], range: searchStart..<visible.endIndex) {
+                    if earliest == nil || r.lowerBound < earliest!.open.lowerBound {
+                        earliest = (r, closeTag)
+                    }
+                }
+            }
+            guard let hit = earliest else { break }
+            guard let closeRange = visible.range(
+                of: hit.closeTag,
+                options: [.caseInsensitive],
+                range: hit.open.upperBound..<visible.endIndex
+            ) else {
+                break
+            }
+            let payload = String(visible[hit.open.upperBound..<closeRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            searchStart = closeRange.upperBound
+
+            guard let data = payload.data(using: .utf8),
+                  let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                continue
+            }
+            let toolName = ((rawObj["tool"] as? String) ?? (rawObj["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !toolName.isEmpty else { continue }
+
+            var argsDict: [String: Any]
+            if let nested = rawObj["arguments"] as? [String: Any] {
+                argsDict = nested
+            } else if let nestedStr = rawObj["arguments"] as? String,
+                      let nestedData = nestedStr.data(using: .utf8),
+                      let parsedNested = (try? JSONSerialization.jsonObject(with: nestedData)) as? [String: Any] {
+                argsDict = parsedNested
+            } else {
+                argsDict = rawObj
+                argsDict.removeValue(forKey: "tool")
+                argsDict.removeValue(forKey: "name")
+            }
+
+            if JSONSerialization.isValidJSONObject(argsDict),
+               let canonicalData = try? JSONSerialization.data(withJSONObject: argsDict, options: [.sortedKeys]),
+               let canonicalStr = String(data: canonicalData, encoding: .utf8) {
+                calls.append(JarvisActionCall(tool: toolName, argumentsJSON: canonicalStr))
+            }
+        }
+        return calls
+    }
+
     /// Strips `<think>...</think>`, `<|channel>thought...<channel|>`, `<action>...</action>`, `<tool_call>...</tool_call>`,
-    /// and lightweight Markdown markers so TTS synthesizes clean natural speech across Qwen3.5/3.8 and Gemma-4 families.
+    /// `<observation>...</observation>`, `<done/>`, and lightweight Markdown markers so TTS synthesizes clean natural speech.
     public static func cleanSpokenReply(_ rawReply: String) -> String {
         var s = rawReply
         let blockPairs: [(String, String)] = [
@@ -131,6 +224,10 @@ public enum JarvisWakeParser {
             ("<|channel>thought", "<channel|>"),
             ("<action>", "</action>"),
             ("<tool_call>", "</tool_call>"),
+            ("<observation>", "</observation>"),
+            ("<tool_response>", "</tool_response>"),
+            ("<done", ">"),
+            ("</done", ">"),
         ]
         for (openTag, closeTag) in blockPairs {
             while let openRange = s.range(of: openTag, options: [.caseInsensitive]) {
@@ -277,6 +374,10 @@ public struct JarvisIncrementalClauseStreamer: Sendable {
         ("<|channel>thought", "<channel|>"),
         ("<action>", "</action>"),
         ("<tool_call>", "</tool_call>"),
+        ("<observation>", "</observation>"),
+        ("<tool_response>", "</tool_response>"),
+        ("<done", ">"),
+        ("</done", ">"),
     ]
     private static let hardTerminators: Set<Character> = ["。", "！", "？", "；", "!", "?", ";"]
     private static let closingQuotes: Set<Character> = ["”", "\"", "’", "'", "）", ")", "】", "]"]
@@ -306,6 +407,12 @@ public struct JarvisIncrementalClauseStreamer: Sendable {
             rawPending.removeAll(keepingCapacity: false)
         }
         return extractReadyClauses(flushingAll: true)
+    }
+
+    public mutating func resetPreservingEmittedCount() {
+        rawPending.removeAll(keepingCapacity: false)
+        activeCloseTag = nil
+        speechBuffer.removeAll(keepingCapacity: false)
     }
 
     private mutating func drainSanitizedVisibleText() {

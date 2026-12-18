@@ -322,7 +322,9 @@ function applyStatusSnapshot(s) {
   const effStatus = (s.lifecycle === "BOOTING") ? "BOOTING" : s.status;
   const stMap = {
     BOOTING: ["正在启动…", "#a78bfa"],
-    STANDBY: ["待命中 · 随时可以叫我", "#38bdf8"], LISTENING: ["正在听您说话", "#10b981"],
+    STANDBY: ["待命中 · 随时可以叫我", "#38bdf8"],
+    OBSERVING: ["观察中 · 可直接继续表达意图", "#22d3ee"],
+    LISTENING: ["正在听您说话", "#10b981"],
     THINKING: ["正在思考…", "#a78bfa"], SPEAKING: ["正在回答", "#38bdf8"]
   };
   const [stLabel, stCol] = stMap[effStatus] || [effStatus, "#38bdf8"];
@@ -331,7 +333,9 @@ function applyStatusSnapshot(s) {
 
   const rem = s.followup_remaining_s || 0;
   const wakeShown = String(s.wake_word || agName).split(",")[0];
-  document.getElementById("followupTxt").textContent = rem > 0 ? `还可以直接接着说 ${Math.ceil(rem)} 秒` : `喊「${wakeShown}」开始对话`;
+  document.getElementById("followupTxt").textContent = rem > 0
+    ? `观察续聊中 · 还有其他意图可直接接着说（${Math.ceil(rem)} 秒）`
+    : (s.require_wake_word ? `喊「${wakeShown}」开始对话` : "持续监听中 · 直接开口即可");
   document.getElementById("followupFill").style.width = `${Math.min(100, (rem / 30.0) * 100)}%`;
   document.getElementById("officeBox").textContent = s.office_summary || "正在读取助手状态…";
 

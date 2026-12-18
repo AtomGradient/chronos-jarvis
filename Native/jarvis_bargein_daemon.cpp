@@ -557,7 +557,7 @@ struct DaemonConfig {
     std::string server_url = "http://127.0.0.1:8098";
     double idle_rms_threshold = 240.0;
     double bargein_rms_threshold = 1220.0;  // Above open-air MacBook Serena AEC residual (~900-1075 RMS), responsive to normal human speech (~1280-6800 RMS)
-    int max_llm_tokens = 160;
+    int max_llm_tokens = 220;
     bool enable_bargein = true;
     bool play_chimes = true;
 };
@@ -594,6 +594,7 @@ struct JarvisAudioRuntime {
     int active_tts_sock = -1;
     std::atomic<int64_t> last_bargein_us{0};
     std::atomic<int64_t> last_spk_nonzero_us{0};
+    std::atomic<int64_t> last_tts_spk_nonzero_us{0};
     std::atomic<double> live_mic_rms_norm{0.0};
     std::atomic<double> live_spk_rms_norm{0.0};
 
@@ -784,8 +785,12 @@ OSStatus vpio_render_cb(
             double v = static_cast<double>(out[i]) / 32768.0;
             s2 += v * v;
         }
+        const int64_t now_t = now_us();
         rt->live_spk_rms_norm.store(std::sqrt(s2 / static_cast<double>(got)), std::memory_order_relaxed);
-        rt->last_spk_nonzero_us.store(now_us(), std::memory_order_release);
+        rt->last_spk_nonzero_us.store(now_t, std::memory_order_release);
+        if (rt->ai_speaking.load(std::memory_order_relaxed)) {
+            rt->last_tts_spk_nonzero_us.store(now_t, std::memory_order_release);
+        }
     }
     return noErr;
 }
@@ -1200,8 +1205,8 @@ int run_self_tests() {
         chk(pop_exact_from_ring_bounded(&test_ring, &stop_f, dst.data(), dst.size(), 25) == FrameReadStatus::kStopped,
             "stopped flag returns kStopped immediately");
     }
-    chk(kSpkPrerollSamples24k == 24000 && DaemonConfig{}.max_llm_tokens == 160,
-        "1000ms (24000 samples @ 24kHz) speaker preroll and 160-token voice cap configured");
+    chk(kSpkPrerollSamples24k == 24000 && DaemonConfig{}.max_llm_tokens == 220,
+        "1000ms (24000 samples @ 24kHz) speaker preroll and 220-token multi-intent voice cap configured");
 
     // Open-air speaker self-echo envelope & barge-in floor regression tests:
     {
@@ -1791,8 +1796,10 @@ int main(int argc, char** argv) {
             above_cnt = 0;
             captured.clear();
         } else {
+            // Only treat active TTS speech + 150ms acoustic decay as `speaking_now` (do NOT let the quiet 880Hz
+            // end-of-turn observation chime extend `speaking_now` by 420ms and wipe immediate user follow-up utterances!).
             const bool speaking_now = rt.ai_speaking.load(std::memory_order_acquire) ||
-                                      (now_us() - rt.last_spk_nonzero_us.load(std::memory_order_acquire) < 420000);
+                                      (now_us() - rt.last_tts_spk_nonzero_us.load(std::memory_order_acquire) < 150000);
             if (prev_speaking_now && !speaking_now) {
                 // Flush pre-roll & partial trigger accumulator right after TTS tail finishes so residual speaker audio never self-transcribes
                 pre_roll.clear();

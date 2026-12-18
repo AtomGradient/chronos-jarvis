@@ -11,11 +11,13 @@ import Foundation
 
 public struct JarvisEngineConfig: Sendable {
     public static let defaultPlainSpokenSystemPrompt =
-        "不允许输出任何 Markdown 格式（禁止使用星号、井号、反引号、代码块、破折号列表或数字编号列表）和任何 Emoji 表情符号，只使用自然简练的纯文本口语回答。"
+        "不允许输出任何 Markdown 格式（禁止使用星号、井号、反引号、代码块、破折号列表或数字编号列表）和任何 Emoji 表情符号，只使用自然流畅的纯文本口语回答。"
+        + "当用户确认你上一轮的提议（如“需要”“好的”“继续”“换一个”）或在一句话中表达多个意图时，必须在当轮直接给出完整实质内容并逐一完成用户的全部意图，绝不能只说“好的，那我再换一个试试”之类的过渡空话就停下。"
 
     public var agentName: String
     public var wakeWord: String
     public var systemPrompt: String
+    public var observationWindowSec: Double
     public var modelIdOrPath: String
     public var vlmModelIdOrPath: String?
     public var asrModelIdOrPath: String?
@@ -36,6 +38,7 @@ public struct JarvisEngineConfig: Sendable {
         agentName: String = "贾维斯",
         wakeWord: String = "贾维斯,jarvis",
         systemPrompt: String = Self.defaultPlainSpokenSystemPrompt,
+        observationWindowSec: Double = 30.0,
         modelIdOrPath: String = ChronosModelLoader.defaultLLMModelId,
         vlmModelIdOrPath: String? = nil,
         asrModelIdOrPath: String? = nil,
@@ -55,6 +58,7 @@ public struct JarvisEngineConfig: Sendable {
         self.agentName = agentName
         self.wakeWord = wakeWord
         self.systemPrompt = systemPrompt
+        self.observationWindowSec = max(5.0, observationWindowSec)
         self.modelIdOrPath = modelIdOrPath
         self.vlmModelIdOrPath = vlmModelIdOrPath
         self.asrModelIdOrPath = asrModelIdOrPath
@@ -70,6 +74,28 @@ public struct JarvisEngineConfig: Sendable {
         self.maxNewTokens = maxNewTokens
         self.preferMetal = preferMetal
         self.tauAmbig = tauAmbig
+    }
+}
+
+public struct JarvisDialogueTurn: Sendable, Equatable {
+    public let user: String
+    public let assistant: String
+    public let wasInterrupted: Bool
+
+    public init(user: String, assistant: String, wasInterrupted: Bool = false) {
+        self.user = user
+        self.assistant = assistant
+        self.wasInterrupted = wasInterrupted
+    }
+}
+
+public struct JarvisObservationStep: Sendable, Equatable {
+    public let assistantRaw: String
+    public let observationText: String
+
+    public init(assistantRaw: String, observationText: String) {
+        self.assistantRaw = assistantRaw
+        self.observationText = observationText
     }
 }
 
@@ -103,6 +129,40 @@ public struct JarvisTurnReport: Sendable, Equatable {
     public let decodeTokensPerSec: Double
     public let totalMs: Double
     public let wakeGated: Bool
+    public let executedAction: String
+    public let observationSteps: Int
+
+    public init(
+        query: String,
+        rawAnswer: String,
+        cleanAnswer: String,
+        capsule: String,
+        routedSlotCount: Int32,
+        zeroGateActive: Bool,
+        splitPrefillUsed: Bool,
+        planeDegraded: Bool,
+        dualHiddenCallCount: UInt64,
+        decodeTokensPerSec: Double,
+        totalMs: Double,
+        wakeGated: Bool,
+        executedAction: String = "",
+        observationSteps: Int = 0
+    ) {
+        self.query = query
+        self.rawAnswer = rawAnswer
+        self.cleanAnswer = cleanAnswer
+        self.capsule = capsule
+        self.routedSlotCount = routedSlotCount
+        self.zeroGateActive = zeroGateActive
+        self.splitPrefillUsed = splitPrefillUsed
+        self.planeDegraded = planeDegraded
+        self.dualHiddenCallCount = dualHiddenCallCount
+        self.decodeTokensPerSec = decodeTokensPerSec
+        self.totalMs = totalMs
+        self.wakeGated = wakeGated
+        self.executedAction = executedAction
+        self.observationSteps = observationSteps
+    }
 }
 
 public struct JarvisHistoryItem: Sendable, Codable, Equatable {
@@ -135,8 +195,11 @@ public struct JarvisHistoryItem: Sendable, Codable, Equatable {
 /// - Strict two-lock concurrency: `computeLock` serializes all Metal/FFI execution single-flight while
 ///   `stateLock` serves `/health`, `/api/status`, `/api/levels`, and `/v1/audio/interrupt` with zero blocking.
 public final class JarvisAgentEngine: @unchecked Sendable {
-    /// Natural spoken reply budget for low-latency conversational voice turns.
-    public static let defaultVoiceMaxNewTokens: Int32 = 160
+    /// Natural spoken reply budget for low-latency multi-intent conversational voice turns.
+    public static let defaultVoiceMaxNewTokens: Int32 = 220
+    public static let maxObservationSteps: Int = 3
+    public static let maxSessionTurns: Int = 10
+    public static let maxSessionWindowUtf8Bytes: Int = 3200
     public let config: JarvisEngineConfig
     public let brain: ChronosBrain
     public private(set) var tts: ChronosTTSSession?
@@ -164,6 +227,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public var followupDeadline: Date = .distantPast
     public var lastTranscript: String = ""
     public var lastReply: String = ""
+    public var lastAction: String = ""
     public var lastOverheardTranscript: String = ""
     public var activeReplyPartial: String = ""
     public var lastRoutedCapsule: String = ""
@@ -174,6 +238,20 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public var syncedGen: Int32 = 0
     public var hotSha256: String = ""
     public var history: [JarvisHistoryItem] = []
+    private var sessionTurns: [JarvisDialogueTurn] = []
+    private var externalSpeakerPlaying: Bool = false
+    private var pendingObservationAfterPlayback: Bool = false
+    private var playbackFallbackDeadline: Date = .distantPast
+    private var customActionTools: [String: (description: String, handler: @Sendable ([String: Any]) -> String)] = [:]
+    private var lastInteractionAt: Date = Date()
+    private var pendingQuietReplay: Bool = false
+    private var pendingDeepConsolidation: Bool = false
+    private var idleReplayRuns: Int = 0
+    private var lastReplayPhase: Int32 = 0
+    private var reinterpretedColdTotal: Int32 = 0
+    private var consolidatedSlotsTotal: Int32 = 0
+    private var selfInteroceptionUpdates: Int32 = 0
+    private var idleMaintenanceTimer: DispatchSourceTimer? = nil
     private var activeEpoch: UInt64 = 1
 
     // Cached FFI telemetry snapshot (refreshed under `computeLock`, read under `stateLock`)
@@ -501,11 +579,14 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             return
         }
         isClosed = true
+        let timer = idleMaintenanceTimer
+        idleMaintenanceTimer = nil
         activeEpoch &+= 1
         currentStatus = "STANDBY"
         activeReplyPartial = ""
         speakerRmsNorm = 0.0
         stateLock.unlock()
+        timer?.cancel()
 
         brain.infer.cancel()
         brain.vlm?.cancel()
@@ -531,13 +612,94 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         stateLock.lock()
         activeEpoch &+= 1
         let ep = activeEpoch
-        currentStatus = "STANDBY"
+        pendingObservationAfterPlayback = false
+        externalSpeakerPlaying = false
+        playbackFallbackDeadline = .distantPast
+        if !micMuted {
+            currentStatus = "OBSERVING"
+            followupDeadline = Date().addingTimeInterval(config.observationWindowSec)
+        } else {
+            currentStatus = "STANDBY"
+        }
         activeReplyPartial = ""
         speakerRmsNorm = 0.0
         stateLock.unlock()
         brain.infer.cancel()
         tts?.cancel()
         return ep
+    }
+
+    /// Registers an additional host/app local action tool for `<action>` -> `<observation>` multi-intent execution.
+    public func registerActionTool(
+        name: String,
+        description: String,
+        handler: @escaping @Sendable ([String: Any]) -> String
+    ) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        stateLock.lock()
+        customActionTools[cleanName] = (description: description, handler: handler)
+        stateLock.unlock()
+    }
+
+    /// Returns a snapshot of the active in-memory multi-turn conversational context window.
+    public func snapshotSessionTurns() -> [JarvisDialogueTurn] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return sessionTurns
+    }
+
+    /// Clears the ephemeral multi-turn dialogue window (and optionally the UI `history` list) without touching persistent On-Device Encrypted Memory.
+    public func clearSessionDialogue(clearUIHistory: Bool = false) {
+        stateLock.lock()
+        sessionTurns.removeAll()
+        if clearUIHistory {
+            history.removeAll()
+            lastTranscript = ""
+            lastReply = ""
+            lastAction = ""
+            lastOverheardTranscript = ""
+        }
+        pendingObservationAfterPlayback = false
+        externalSpeakerPlaying = false
+        if currentStatus == "OBSERVING" {
+            currentStatus = "STANDBY"
+            followupDeadline = .distantPast
+        }
+        stateLock.unlock()
+    }
+
+    private func refreshObservationExpiryLocked(now: Date = Date()) {
+        if pendingObservationAfterPlayback && now >= playbackFallbackDeadline {
+            pendingObservationAfterPlayback = false
+            externalSpeakerPlaying = false
+            speakerRmsNorm = 0.0
+            if !micMuted {
+                currentStatus = "OBSERVING"
+                followupDeadline = now.addingTimeInterval(config.observationWindowSec)
+            } else {
+                currentStatus = "STANDBY"
+            }
+        }
+        if currentStatus == "OBSERVING" {
+            if micMuted || now >= followupDeadline {
+                currentStatus = "STANDBY"
+            }
+        }
+    }
+
+    private func pushSessionTurnLocked(user: String, assistant: String, wasInterrupted: Bool) {
+        guard !privateSession else { return }
+        let u = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = assistant.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty, !a.isEmpty else { return }
+        let storedAssistant = (wasInterrupted && !a.contains("播报途中被用户打断"))
+            ? "\(a)（播报途中被用户打断）"
+            : a
+        sessionTurns.append(JarvisDialogueTurn(user: u, assistant: storedAssistant, wasInterrupted: wasInterrupted))
+        if sessionTurns.count > Self.maxSessionTurns {
+            sessionTurns.removeFirst(sessionTurns.count - Self.maxSessionTurns)
+        }
     }
 
     /// Parses owner vs untrusted source kind from HTTP JSON body (`source_kind` string/int OR `untrusted: true`).
@@ -601,6 +763,13 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         let saved = try brain.save(stateDir: config.stateDir)
         let tel = try brain.epistemicTelemetry()
         refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
+        if sourceKind != .externalUntrusted {
+            stateLock.lock()
+            pendingQuietReplay = true
+            pendingDeepConsolidation = true
+            lastInteractionAt = Date()
+            stateLock.unlock()
+        }
 
         return JarvisIngestReport(
             originEventId: outcome.originEventId,
@@ -713,37 +882,506 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
         let saved = try brain.save(stateDir: config.stateDir)
         refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
+        stateLock.lock()
+        pendingQuietReplay = true
+        pendingDeepConsolidation = true
+        lastInteractionAt = Date()
+        stateLock.unlock()
         return out
     }
 
-    /// Runs offline / quiet-wake consolidation replay (`phaseLevel = 1` SWR or `2` SWS) serialized under `computeLock`.
-    public func idleConsolidate(phaseLevel: Int32 = 2) throws {
+    private static func currentNormalizedThermalLoad() -> Float {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return 0.15
+        case .fair: return 0.40
+        case .serious: return 0.72
+        case .critical: return 0.95
+        @unknown default: return 0.25
+        }
+    }
+
+    /// Synchronizes the endogenous self-referential meta-slot (`S_self` in `H`, zero observer back-action)
+    /// via `ChronosLearnSession.syncInteroception` so Jarvis can natively introspect its own memory & host state.
+    @discardableResult
+    public func syncSelfInteroception() throws -> Int32 {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+        return try syncSelfInteroceptionUnderComputeLock()
+    }
+
+    @discardableResult
+    private func syncSelfInteroceptionUnderComputeLock() throws -> Int32 {
+        let info = try? brain.learn.info()
+        let maxSlots = max(Int32(1), info?.maxHotSlots ?? 32)
+        let activeSlots = max(Int32(0), info?.activeSlotCount ?? 0)
+        let memPressure = min(1.0, max(0.0, Float(activeSlots) / Float(maxSlots)))
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let updated = try brain.learn.syncInteroception(
+            nowUtcIso: isoNow,
+            thermalLoad: Self.currentNormalizedThermalLoad(),
+            memoryPressure: memPressure,
+            batteryLevel: 1.0
+        )
+        if updated > 0 {
+            stateLock.lock()
+            selfInteroceptionUpdates &+= updated
+            stateLock.unlock()
+        }
+        return updated
+    }
+
+    /// Structured introspection of active and paged historical memory slots via `ChronosBrain.introspect`.
+    public func introspectMemory(
+        sourceFilter: String? = nil,
+        includeCold: Bool = true,
+        limit: Int32 = 32,
+        offset: Int32 = 0
+    ) throws -> String {
+        computeLock.lock()
+        defer { computeLock.unlock() }
+        try requireOpenUnderComputeLock()
+        return try brain.introspect(
+            sourceFilter: sourceFilter,
+            includeCold: includeCold,
+            limit: limit,
+            offset: offset
+        )
+    }
+
+    /// Runs offline / quiet-wake consolidation replay (`phaseLevel = 1` Quiet-Wake SWR or `2` Deep-Idle SWS)
+    /// plus endogenous self-interoception refresh serialized under `computeLock`.
+    @discardableResult
+    public func idleConsolidate(phaseLevel: Int32 = 2) throws -> ChronosLearnReplayOutcome {
         computeLock.lock()
         defer { computeLock.unlock() }
         try requireOpenUnderComputeLock()
 
+        let clampedPhase = max(Int32(1), min(Int32(2), phaseLevel))
         let isoNow = ISO8601DateFormatter().string(from: Date())
-        _ = try brain.learn.replay(nowUtcIso: isoNow, phaseLevel: phaseLevel)
+        let replayOut = try brain.learn.replay(nowUtcIso: isoNow, phaseLevel: clampedPhase)
+        _ = try? syncSelfInteroceptionUnderComputeLock()
         let saved = try brain.save(stateDir: config.stateDir)
         refreshCachedTelemetryUnderComputeLock(savedGen: saved.generationId, savedDigest: saved.hotSha256)
+
+        stateLock.lock()
+        idleReplayRuns += 1
+        lastReplayPhase = replayOut.phaseLevel
+        reinterpretedColdTotal &+= replayOut.reinterpretedColdCount
+        consolidatedSlotsTotal &+= replayOut.consolidatedSlotCount
+        pendingQuietReplay = false
+        if clampedPhase >= 2 {
+            pendingDeepConsolidation = false
+        }
+        stateLock.unlock()
+        return replayOut
     }
 
-    /// Routes `query` against `ChronosLearnSession` using the unmodified user query (preserving exact manifold
-    /// retrieval and privacy gating), then invokes `ChronosInferSession` with `config.systemPrompt` enforcing
-    /// pure plain-text spoken output (no Markdown, no Emoji).
-    private func askBrainWithSystemPromptUnderComputeLock(
+    /// Starts non-blocking background brain-inspired idle maintenance (`phase=1` Quiet-Wake SWR after 45s quiet,
+    /// `phase=2` Deep-Idle SWS after 180s quiet) using `computeLock.try()` so it never stalls live speech or inference.
+    public func startAutonomousIdleMaintenance(
+        quietWakeDelaySec: TimeInterval = 45.0,
+        deepIdleDelaySec: TimeInterval = 180.0
+    ) {
+        _ = try? syncSelfInteroception()
+        stateLock.lock()
+        if isClosed || idleMaintenanceTimer != nil {
+            stateLock.unlock()
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 15.0, repeating: 15.0, leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let closed = self.isClosed
+            let status = self.currentStatus
+            let spkPlaying = self.externalSpeakerPlaying
+            let idleSec = Date().timeIntervalSince(self.lastInteractionAt)
+            let wantDeep = self.pendingDeepConsolidation && idleSec >= deepIdleDelaySec
+            let wantQuiet = self.pendingQuietReplay && idleSec >= quietWakeDelaySec
+            self.stateLock.unlock()
+
+            guard !closed, status == "STANDBY", !spkPlaying, (wantDeep || wantQuiet) else { return }
+            guard self.computeLock.try() else { return }
+            defer { self.computeLock.unlock() }
+            let targetPhase: Int32 = wantDeep ? 2 : 1
+            _ = try? self.idleConsolidate(phaseLevel: targetPhase)
+        }
+        idleMaintenanceTimer = timer
+        stateLock.unlock()
+        timer.resume()
+    }
+
+    /// Composes a family-native multi-turn + `<observation>` continuation prompt from `ChronosInferSession.formatCapsulePrompt`,
+    /// supporting both `Qwen3.5/3.8` ChatML (`<|im_start|>`) and `Gemma-4` (`<|turn>`) without private C++ headers.
+    public static func composeMultiturnPrompt(
+        singleTurnTemplate: String,
+        query: String,
+        agentName: String,
+        systemPrompt: String,
+        actionInstruction: String,
+        priorTurns: [JarvisDialogueTurn],
+        observationSteps: [JarvisObservationStep] = []
+    ) -> String {
+        // Bound prior turns to `maxSessionTurns` and `maxSessionWindowUtf8Bytes` from the most recent tail.
+        var selectedRev: [JarvisDialogueTurn] = []
+        var usedBytes = 0
+        for turn in priorTurns.suffix(maxSessionTurns).reversed() {
+            let turnBytes = turn.user.utf8.count + turn.assistant.utf8.count + 48
+            if !selectedRev.isEmpty && (usedBytes + turnBytes > maxSessionWindowUtf8Bytes) {
+                break
+            }
+            selectedRev.append(turn)
+            usedBytes += turnBytes
+        }
+        let boundedTurns = Array(selectedRev.reversed())
+
+        let cleanAgent = agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAct = actionInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var directiveParts: [String] = []
+        if !cleanAgent.isEmpty && !cleanSys.isEmpty {
+            directiveParts.append("你是\(cleanAgent)。\(cleanSys)")
+        } else if !cleanAgent.isEmpty {
+            directiveParts.append("你是\(cleanAgent)。")
+        } else if !cleanSys.isEmpty {
+            directiveParts.append(cleanSys)
+        }
+        if !cleanAct.isEmpty {
+            directiveParts.append(cleanAct)
+        }
+        let directiveBlock = directiveParts.joined(separator: "\n")
+
+        // 1. Qwen3.5 / Qwen3.8 ChatML framing
+        if singleTurnTemplate.contains("<|im_start|>user\n") {
+            let assistantOpenTag = "<|im_start|>assistant\n"
+            let assistantPrefix: String
+            if let r = singleTurnTemplate.range(of: assistantOpenTag, options: .backwards) {
+                assistantPrefix = String(singleTurnTemplate[r.lowerBound...])
+            } else {
+                assistantPrefix = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            }
+
+            var nativeSystemBody = ""
+            if singleTurnTemplate.hasPrefix("<|im_start|>system\n"),
+               let endSys = singleTurnTemplate.range(of: "<|im_end|>\n") {
+                let bodyStart = singleTurnTemplate.index(singleTurnTemplate.startIndex, offsetBy: "<|im_start|>system\n".count)
+                nativeSystemBody = String(singleTurnTemplate[bodyStart..<endSys.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            var sysSections: [String] = []
+            if !directiveBlock.isEmpty {
+                sysSections.append(directiveBlock)
+            }
+            if !nativeSystemBody.isEmpty {
+                sysSections.append(nativeSystemBody)
+            }
+
+            var out = ""
+            if !sysSections.isEmpty {
+                out += "<|im_start|>system\n" + sysSections.joined(separator: "\n") + "\n<|im_end|>\n"
+            }
+            for t in boundedTurns {
+                out += "<|im_start|>user\n\(t.user)<|im_end|>\n"
+                out += "\(assistantPrefix)\(t.assistant)<|im_end|>\n"
+            }
+            out += "<|im_start|>user\n\(query)<|im_end|>\n"
+            for step in observationSteps {
+                out += "\(assistantPrefix)\(step.assistantRaw)<|im_end|>\n"
+                out += "<|im_start|>user\n\(step.observationText)<|im_end|>\n"
+            }
+            out += assistantPrefix
+            return out
+        }
+
+        // 2. Gemma-4 `<|turn>` framing
+        if let userOpen = singleTurnTemplate.range(of: "<|turn>user\n") {
+            let bosPrefix = String(singleTurnTemplate[..<userOpen.lowerBound])
+            let modelOpenTag = "<|turn>model\n"
+            let modelPrefix: String
+            let currentUserBody: String
+            if let modelRange = singleTurnTemplate.range(of: modelOpenTag, options: .backwards) {
+                modelPrefix = String(singleTurnTemplate[modelRange.lowerBound...])
+                var between = String(singleTurnTemplate[userOpen.upperBound..<modelRange.lowerBound])
+                if let closeTurn = between.range(of: "<turn|>", options: .backwards) {
+                    between = String(between[..<closeTurn.lowerBound])
+                }
+                currentUserBody = between
+            } else {
+                modelPrefix = modelOpenTag
+                currentUserBody = query
+            }
+
+            var out = bosPrefix
+            if boundedTurns.isEmpty {
+                let firstUser = directiveBlock.isEmpty ? currentUserBody : "\(directiveBlock)\n\n\(currentUserBody)"
+                out += "<|turn>user\n\(firstUser)<turn|>\n"
+            } else {
+                for (idx, t) in boundedTurns.enumerated() {
+                    let uText = (idx == 0 && !directiveBlock.isEmpty) ? "\(directiveBlock)\n\n\(t.user)" : t.user
+                    out += "<|turn>user\n\(uText)<turn|>\n"
+                    out += "<|turn>model\n\(t.assistant)<turn|>\n"
+                }
+                out += "<|turn>user\n\(currentUserBody)<turn|>\n"
+            }
+            for step in observationSteps {
+                out += "<|turn>model\n\(step.assistantRaw)<turn|>\n"
+                out += "<|turn>user\n\(step.observationText)<turn|>\n"
+            }
+            out += modelPrefix
+            return out
+        }
+
+        return singleTurnTemplate
+    }
+
+    private func buildActionProtocolInstruction() -> String {
+        stateLock.lock()
+        let customList = customActionTools.map { "\($0.key): \($0.value.description)" }.sorted()
+        stateLock.unlock()
+        var lines: [String] = [
+            "本地动作与观察续行机制：仅当用户明确要求执行下列本机操作时，在回复中输出 <action>{\"tool\":\"工具名\",...}</action>，系统执行后会向你返回 <observation>结果</observation>；若用户原话还包含其他尚未完成的意图，收到 <observation> 后必须继续用纯文本口语一并回答完（普通问答、追问、讲笑话、科普或闲聊严禁输出 <action>）：",
+            "1) 记住或修改个人事实/日程/偏好：<action>{\"tool\":\"remember_fact\",\"fact\":\"要记住的内容\",\"topic\":\"general\"}</action>",
+            "2) 仅当用户询问本机共存了多少条记忆、或系统未提供相关记录而用户明确要求检索历史记忆时：<action>{\"tool\":\"inspect_memory\",\"query\":\"检索词\"}</action>（若系统提示已附带相关记忆记录，直接据此作答，无需调用）",
+            "3) 忘掉最近几轮对话：<action>{\"tool\":\"forget_recent_dialogue\",\"turns\":1}</action>",
+            "4) 切换播报音色(serena/vivian/eric/ryan)：<action>{\"tool\":\"set_speaker\",\"speaker\":\"serena\"}</action>",
+            "5) 开关唤醒词模式：<action>{\"tool\":\"set_wake_word_mode\",\"enabled\":true}</action>",
+        ]
+        for (idx, desc) in customList.enumerated() {
+            lines.append("\(idx + 6)) \(desc)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func extractPlainCapsuleSnippets(_ capsule: String) -> [String] {
+        var out: [String] = []
+        for rawLine in capsule.split(separator: "\n") {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("-") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            while line.hasPrefix("["), let closeBracket = line.firstIndex(of: "]") {
+                line = String(line[line.index(after: closeBracket)...]).trimmingCharacters(in: .whitespaces)
+            }
+            if !line.isEmpty {
+                out.append(line)
+            }
+        }
+        return out
+    }
+
+    private func executeActionCallsUnderComputeLock(
+        _ calls: [JarvisActionCall],
+        source: String,
+        isPrivate: Bool,
+        learnedGen: inout Int32,
+        didForgetDialogue: inout Bool
+    ) -> (observationPayload: String, rawObservationJSON: String, priorToolCallName: String, actionSummary: String) {
+        var obsObjects: [[String: Any]] = []
+        var summaries: [String] = []
+
+        for call in calls {
+            let args = call.argumentsObject()
+            switch call.tool {
+            case "remember_fact":
+                let fact = ((args["fact"] as? String) ?? (args["text"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let topic = ((args["topic"] as? String) ?? "general")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if isPrivate {
+                    obsObjects.append(["ok": false, "tool": "remember_fact", "reason": "private_session_active"])
+                    summaries.append("remember_fact[PRIVATE_SKIPPED]")
+                } else if fact.isEmpty {
+                    obsObjects.append(["ok": false, "tool": "remember_fact", "reason": "empty_fact"])
+                } else if let rep = try? remember(
+                    fact,
+                    topic: topic.isEmpty ? "general" : topic,
+                    source: source,
+                    sourceKind: .ownerExplicit
+                ) {
+                    learnedGen = max(learnedGen, rep.syncedGenerationId)
+                    obsObjects.append([
+                        "ok": true,
+                        "tool": "remember_fact",
+                        "fact": fact,
+                        "synced_gen": rep.syncedGenerationId,
+                        "active_slots": rep.activeSlotCount,
+                    ])
+                    summaries.append("remember_fact")
+                } else {
+                    obsObjects.append(["ok": false, "tool": "remember_fact", "reason": "save_failed"])
+                }
+
+            case "inspect_memory":
+                let q = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = try? syncSelfInteroceptionUnderComputeLock()
+                let info = try? brain.learn.info()
+                var matched: [String] = []
+                if !q.isEmpty && !isPrivate {
+                    let tap = try? brain.infer.captureDualHiddenSequence(
+                        text: q,
+                        includeNll: false,
+                        includeHashes: true,
+                        retainState: false
+                    )
+                    if let r = try? brain.learn.routeReadoutV2(
+                        query: q,
+                        options: ChronosLearnRouteOptions(
+                            routeMode: .auto,
+                            maxSlots: 4,
+                            neighborHops: 1,
+                            dHidden: tap?.hiddenSize ?? 0,
+                            queryNTok: tap?.packedLearnNTok ?? 0,
+                            queryE0Hidden: tap?.e0,
+                            queryHmHidden: tap?.hm
+                        ),
+                        includeCleanChat: false,
+                        maxSlotsOut: 4
+                    ), r.routedSlotCount > 0 {
+                        matched = Self.extractPlainCapsuleSnippets(r.capsule)
+                    }
+                }
+                stateLock.lock()
+                let repRuns = self.idleReplayRuns
+                let repReint = self.reinterpretedColdTotal
+                let repCoal = self.consolidatedSlotsTotal
+                stateLock.unlock()
+                obsObjects.append([
+                    "ok": true,
+                    "tool": "inspect_memory",
+                    "active_slots": info?.activeSlotCount ?? 0,
+                    "cold_records": info?.coldRecordCount ?? 0,
+                    "synced_gen": syncedGen,
+                    "idle_replay_runs": repRuns,
+                    "reinterpreted_cold_records": repReint,
+                    "consolidated_slots": repCoal,
+                    "matched_records": matched,
+                ])
+                summaries.append("inspect_memory")
+
+            case "forget_recent_dialogue":
+                let turns = max(1, min(24, (args["turns"] as? NSNumber)?.intValue ?? 1))
+                didForgetDialogue = true
+                stateLock.lock()
+                let dropSession = min(turns, sessionTurns.count)
+                if dropSession > 0 {
+                    sessionTurns.removeLast(dropSession)
+                }
+                let dropHist = min(turns, history.count)
+                if dropHist > 0 {
+                    history.removeFirst(dropHist)
+                }
+                let remTurns = sessionTurns.count
+                stateLock.unlock()
+                obsObjects.append([
+                    "ok": true,
+                    "tool": "forget_recent_dialogue",
+                    "forgot_turns": turns,
+                    "remaining_session_turns": remTurns,
+                ])
+                summaries.append("forget_recent_dialogue(\(turns))")
+
+            case "set_speaker":
+                let spk = ((args["speaker"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let allowed = ["serena", "vivian", "eric", "ryan"]
+                if allowed.contains(spk) {
+                    stateLock.lock()
+                    self.speaker = spk
+                    stateLock.unlock()
+                    obsObjects.append(["ok": true, "tool": "set_speaker", "speaker": spk])
+                    summaries.append("set_speaker(\(spk))")
+                } else {
+                    obsObjects.append(["ok": false, "tool": "set_speaker", "allowed": allowed])
+                }
+
+            case "set_wake_word_mode":
+                let en: Bool
+                if let b = args["enabled"] as? Bool {
+                    en = b
+                } else if let n = args["enabled"] as? NSNumber {
+                    en = n.boolValue
+                } else {
+                    en = false
+                }
+                stateLock.lock()
+                self.requireWakeWord = en
+                if en {
+                    self.followupDeadline = Date().addingTimeInterval(config.observationWindowSec)
+                }
+                stateLock.unlock()
+                obsObjects.append(["ok": true, "tool": "set_wake_word_mode", "require_wake_word": en])
+                summaries.append("set_wake_word_mode(\(en))")
+
+            default:
+                stateLock.lock()
+                let custom = customActionTools[call.tool]
+                stateLock.unlock()
+                if let custom = custom {
+                    let resultText = custom.handler(args)
+                    obsObjects.append(["ok": true, "tool": call.tool, "result": resultText])
+                    summaries.append(call.tool)
+                } else {
+                    obsObjects.append(["ok": false, "tool": call.tool, "reason": "unknown_tool"])
+                }
+            }
+        }
+
+        let jsonStr: String
+        if let data = try? JSONSerialization.data(withJSONObject: obsObjects, options: [.sortedKeys]),
+           let s = String(data: data, encoding: .utf8) {
+            jsonStr = s
+        } else {
+            jsonStr = "[{\"ok\":true}]"
+        }
+        let observationEnvelope =
+            "<observation>\(jsonStr)</observation>\n"
+            + "如果刚才的口语回复尚未向用户说明该结果，或者用户原话中还有其他尚未回答的意图/请求，请直接用纯文本自然口语接着完整说完（不要重复刚才已经说过的话，禁止任何 Markdown 和 Emoji）；如果所有意图和确认都已在刚才的话里完整说完，请只输出 <done/>。"
+        return (observationEnvelope, jsonStr, calls.last?.tool ?? "", summaries.joined(separator: ", "))
+    }
+
+    private static func joinSpokenStepTexts(_ parts: [String]) -> String {
+        let nonEmpty = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard var acc = nonEmpty.first else { return "" }
+        let endPunct: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", ";"]
+        for nxt in nonEmpty.dropFirst() {
+            if let lastCh = acc.last, !endPunct.contains(lastCh) {
+                acc += "。"
+            }
+            acc += nxt
+        }
+        return acc
+    }
+
+    /// Routes `query` against `ChronosLearnSession`, formats a true multi-turn dialogue prompt with `sessionTurns`,
+    /// and runs an `<action>` -> `<observation>` multi-step continuation loop (`<= maxObservationSteps`) so compound
+    /// user intents and follow-up confirmations complete seamlessly in one conversational turn.
+    private func runMultiturnObservationLoopUnderComputeLock(
         _ query: String,
+        source: String,
+        isPrivate: Bool,
         maxNewTokens: Int32,
-        onToken: ((Int32, Int32, String) -> Bool)?
+        learnedGen: inout Int32,
+        didForgetDialogue: inout Bool,
+        onVisibleToken: ((String) -> Bool)?,
+        onStepBoundaryBeforeObservation: (() -> Bool)? = nil
     ) throws -> (
-        text: String,
+        rawText: String,
+        spokenText: String,
         capsule: String,
         routedSlotCount: Int32,
         zeroGateActive: Bool,
         splitPrefillUsed: Bool,
         planeDegraded: Bool,
         dualHiddenCallCount: UInt64,
-        inferOutput: ChronosInferOutput
+        firstPrefillMs: Double,
+        totalMs: Double,
+        decodeTokensPerSec: Double,
+        executedAction: String,
+        observationStepsCount: Int
     ) {
         let tap = try? brain.infer.captureDualHiddenSequence(
             text: query,
@@ -765,36 +1403,164 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             includeCleanChat: false,
             maxSlotsOut: 4
         )
-        let zeroGate = (routed.routedSlotCount == 0)
-        let activeCapsule: String? = zeroGate ? nil : routed.capsule
+        var effectiveRoutedCount = routed.routedSlotCount
+        var effectiveZeroGate = (routed.routedSlotCount == 0)
+        var currentActiveCapsule: String? = effectiveZeroGate ? nil : routed.capsule
 
         stateLock.lock()
         let curName = self.agentName
+        let priorTurns = isPrivate ? [] : self.sessionTurns
+        lastInteractionAt = Date()
         stateLock.unlock()
-        let sysRule = config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let framedQuestion: String
-        if sysRule.isEmpty {
-            framedQuestion = query
-        } else {
-            framedQuestion = "你是\(curName)。系统提示词：\(sysRule)\n用户：\(query)"
+
+        var currentSingleTurnTemplate = try brain.infer.formatCapsulePrompt(
+            question: query,
+            routedCapsule: currentActiveCapsule
+        )
+        let actionInstr = buildActionProtocolInstruction()
+
+        var obsSteps: [JarvisObservationStep] = []
+        var rawSteps: [String] = []
+        var spokenSteps: [String] = []
+        var actionSummaries: [String] = []
+        var firstPrefillMs: Double = 0.0
+        var totalDecodeMs: Double = 0.0
+        var totalGenTokens: Int32 = 0
+        var totalElapsedMs: Double = 0.0
+        var cancelledByCallback = false
+
+        for stepIdx in 0..<Self.maxObservationSteps {
+            let prompt = Self.composeMultiturnPrompt(
+                singleTurnTemplate: currentSingleTurnTemplate,
+                query: query,
+                agentName: curName,
+                systemPrompt: config.systemPrompt,
+                actionInstruction: actionInstr,
+                priorTurns: priorTurns,
+                observationSteps: obsSteps
+            )
+
+            var stepNeedsLeadingPeriod = false
+            if stepIdx > 0, let prevSpoken = spokenSteps.last, !prevSpoken.isEmpty {
+                let endPunct: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", ";"]
+                if let lastCh = prevSpoken.last, !endPunct.contains(lastCh) {
+                    stepNeedsLeadingPeriod = true
+                }
+            }
+            var emittedLeadingSep = false
+
+            let stepOut = try brain.infer.generate(
+                prompt: prompt,
+                maxNewTokens: maxNewTokens,
+                onToken: { _, _, piece in
+                    guard !piece.isEmpty else { return true }
+                    if stepNeedsLeadingPeriod && !emittedLeadingSep {
+                        let cleanCheck = JarvisWakeParser.cleanSpokenReply(piece)
+                        if !cleanCheck.isEmpty {
+                            emittedLeadingSep = true
+                            if let cb = onVisibleToken, !cb("。") {
+                                cancelledByCallback = true
+                                return false
+                            }
+                        }
+                    }
+                    if let cb = onVisibleToken, !cb(piece) {
+                        cancelledByCallback = true
+                        return false
+                    }
+                    return true
+                }
+            )
+
+            if stepIdx == 0 {
+                firstPrefillMs = stepOut.prefillMs
+            }
+            totalDecodeMs += stepOut.decodeMs
+            totalGenTokens += stepOut.generatedTokens
+            totalElapsedMs += stepOut.totalMs
+
+            rawSteps.append(stepOut.text)
+            let stepSpoken = JarvisWakeParser.cleanSpokenReply(stepOut.text)
+            if !stepSpoken.isEmpty {
+                spokenSteps.append(stepSpoken)
+            }
+
+            if cancelledByCallback || stepOut.finishReason == "cancelled" {
+                break
+            }
+
+            let actionCalls = JarvisWakeParser.extractActionCalls(stepOut.text)
+            if actionCalls.isEmpty || stepIdx + 1 >= Self.maxObservationSteps {
+                break
+            }
+
+            if let boundaryCb = onStepBoundaryBeforeObservation, !boundaryCb() {
+                break
+            }
+
+            let exec = executeActionCallsUnderComputeLock(
+                actionCalls,
+                source: source,
+                isPrivate: isPrivate,
+                learnedGen: &learnedGen,
+                didForgetDialogue: &didForgetDialogue
+            )
+            if !exec.actionSummary.isEmpty {
+                actionSummaries.append(exec.actionSummary)
+            }
+            // Native ChronosLearnKit observation-conditioned re-routing (`priorToolCall` + `toolObservation`):
+            // lets newly observed tool/memory outcomes unlock multi-hop memory records for remaining user intents.
+            if !isPrivate, !exec.priorToolCallName.isEmpty,
+               let rerouted = try? brain.learn.routeReadoutV2(
+                   query: query,
+                   options: ChronosLearnRouteOptions(
+                       routeMode: .auto,
+                       maxSlots: 4,
+                       neighborHops: 1,
+                       priorToolCall: exec.priorToolCallName,
+                       toolObservation: exec.rawObservationJSON,
+                       dHidden: tap?.hiddenSize ?? 0,
+                       queryNTok: tap?.packedLearnNTok ?? 0,
+                       queryE0Hidden: tap?.e0,
+                       queryHmHidden: tap?.hm
+                   ),
+                   includeCleanChat: false,
+                   maxSlotsOut: 4
+               ), rerouted.routedSlotCount > 0 {
+                effectiveRoutedCount = max(effectiveRoutedCount, rerouted.routedSlotCount)
+                effectiveZeroGate = false
+                currentActiveCapsule = rerouted.capsule
+                if let refreshedTpl = try? brain.infer.formatCapsulePrompt(
+                    question: query,
+                    routedCapsule: currentActiveCapsule
+                ) {
+                    currentSingleTurnTemplate = refreshedTpl
+                }
+            }
+            obsSteps.append(JarvisObservationStep(
+                assistantRaw: stepOut.text,
+                observationText: exec.observationPayload
+            ))
         }
 
-        let inferOut = try brain.infer.answer(
-            question: framedQuestion,
-            routedCapsule: activeCapsule,
-            maxNewTokens: maxNewTokens,
-            allowMemoReuse: false,
-            onToken: onToken
-        )
+        let avgTokPerSec = (totalDecodeMs > 0.5 && totalGenTokens > 0)
+            ? (Double(totalGenTokens) * 1000.0 / totalDecodeMs)
+            : 0.0
+
         return (
-            text: inferOut.text,
-            capsule: activeCapsule ?? "",
-            routedSlotCount: routed.routedSlotCount,
-            zeroGateActive: zeroGate,
+            rawText: rawSteps.joined(separator: "\n"),
+            spokenText: Self.joinSpokenStepTexts(spokenSteps),
+            capsule: currentActiveCapsule ?? "",
+            routedSlotCount: effectiveRoutedCount,
+            zeroGateActive: effectiveZeroGate,
             splitPrefillUsed: false,
             planeDegraded: tap == nil,
             dualHiddenCallCount: brain.dualHiddenCallCount,
-            inferOutput: inferOut
+            firstPrefillMs: firstPrefillMs,
+            totalMs: totalElapsedMs,
+            decodeTokensPerSec: avgTokPerSec,
+            executedAction: actionSummaries.joined(separator: ", "),
+            observationStepsCount: obsSteps.count
         )
     }
 
@@ -803,13 +1569,14 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     private func schedulePassiveDialogueLearningIfEligible(
         query: String,
         reply: String,
+        priorTopicHint: String?,
         source: String,
         alreadyLearnedExplicitly: Bool
     ) {
         guard !alreadyLearnedExplicitly else { return }
         let trimmedQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedA = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmedQ.count >= 4, !trimmedA.isEmpty else { return }
+        guard (trimmedQ.count >= 4 || (trimmedQ.count >= 2 && trimmedA.count >= 24)), !trimmedA.isEmpty else { return }
         stateLock.lock()
         let isPriv = self.privateSession
         let curName = self.agentName
@@ -818,7 +1585,13 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         guard !isPriv, !closed else { return }
 
         let conciseReply = trimmedA.count > 220 ? String(trimmedA.prefix(220)) + "…" : trimmedA
-        let episodeText = "对话记录｜用户：\(trimmedQ)｜\(curName)：\(conciseReply)"
+        let episodeText: String
+        if trimmedQ.count < 6, let hint = priorTopicHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            let shortHint = hint.count > 48 ? String(hint.prefix(48)) + "…" : hint
+            episodeText = "对话记录｜承接「\(shortHint)」用户追问：\(trimmedQ)｜\(curName)：\(conciseReply)"
+        } else {
+            episodeText = "对话记录｜用户：\(trimmedQ)｜\(curName)：\(conciseReply)"
+        }
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
@@ -888,9 +1661,11 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             if dec.wakeOnly {
                 let greeting = "我在，请说。"
                 stateLock.lock()
-                followupDeadline = Date().addingTimeInterval(30.0)
+                currentStatus = micMuted ? "STANDBY" : "OBSERVING"
+                followupDeadline = Date().addingTimeInterval(config.observationWindowSec)
                 lastTranscript = rawText
                 lastReply = greeting
+                lastAction = ""
                 lastOverheardTranscript = ""
                 stateLock.unlock()
                 return JarvisTurnReport(
@@ -914,37 +1689,52 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
 
         stateLock.lock()
+        pendingObservationAfterPlayback = false
         currentStatus = "THINKING"
         activeReplyPartial = ""
         lastOverheardTranscript = ""
         let isPrivate = self.privateSession
+        let priorUserHint = self.sessionTurns.last?.user
         stateLock.unlock()
 
         var learnedGen: Int32 = 0
+        var didForgetDialogue = false
         if learnDeclarativeUpdate && !isPrivate {
             let rep = try remember(effectiveQuery, topic: topic, source: source, sourceKind: .ownerExplicit)
             learnedGen = rep.syncedGenerationId
         }
 
         let tokenLimit = maxNewTokens ?? config.maxNewTokens
+        var rawStreamAcc = ""
         let ans: (
-            text: String,
+            rawText: String,
+            spokenText: String,
             capsule: String,
             routedSlotCount: Int32,
             zeroGateActive: Bool,
             splitPrefillUsed: Bool,
             planeDegraded: Bool,
             dualHiddenCallCount: UInt64,
-            inferOutput: ChronosInferOutput
+            firstPrefillMs: Double,
+            totalMs: Double,
+            decodeTokensPerSec: Double,
+            executedAction: String,
+            observationStepsCount: Int
         )
         do {
-            ans = try askBrainWithSystemPromptUnderComputeLock(
+            ans = try runMultiturnObservationLoopUnderComputeLock(
                 effectiveQuery,
+                source: source,
+                isPrivate: isPrivate,
                 maxNewTokens: tokenLimit,
-                onToken: { [weak self] _, _, piece in
+                learnedGen: &learnedGen,
+                didForgetDialogue: &didForgetDialogue,
+                onVisibleToken: { [weak self] piece in
+                    rawStreamAcc += piece
                     if let self = self {
+                        let cleanPartial = JarvisWakeParser.cleanSpokenReply(rawStreamAcc)
                         self.stateLock.lock()
-                        self.activeReplyPartial += piece
+                        self.activeReplyPartial = cleanPartial
                         self.stateLock.unlock()
                     }
                     if let cb = onToken {
@@ -963,8 +1753,10 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             throw error
         }
 
-        let clean = JarvisWakeParser.cleanSpokenReply(ans.text)
-        let displayReply = clean.isEmpty ? ans.text.trimmingCharacters(in: .whitespacesAndNewlines) : clean
+        let clean = ans.spokenText.isEmpty ? JarvisWakeParser.cleanSpokenReply(ans.rawText) : ans.spokenText
+        let displayReply = clean.isEmpty
+            ? (ans.executedAction.isEmpty ? ans.rawText.trimmingCharacters(in: .whitespacesAndNewlines) : "好的，已完成。")
+            : clean
 
         let tsFmt = DateFormatter()
         tsFmt.dateFormat = "HH:mm:ss"
@@ -973,44 +1765,49 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         refreshCachedTelemetryUnderComputeLock()
 
         stateLock.lock()
-        currentStatus = "STANDBY"
+        currentStatus = micMuted ? "STANDBY" : "OBSERVING"
         activeReplyPartial = ""
         lastTranscript = effectiveQuery
         lastReply = displayReply
+        lastAction = ans.executedAction
         lastRoutedCapsule = ans.capsule
         lastRoutedSlots = ans.routedSlotCount
-        lastTtfaMs = ans.inferOutput.prefillMs
-        lastTokPerSec = ans.inferOutput.decodeTokensPerSec
-        followupDeadline = Date().addingTimeInterval(30.0)
-        let item = JarvisHistoryItem(
-            tsLocal: tsStr,
-            source: source,
-            syncedGen: syncedGen,
-            learnedGen: learnedGen,
-            ttfaMs: (ans.inferOutput.prefillMs * 10.0).rounded() / 10.0,
-            transcript: effectiveQuery,
-            reply: displayReply,
-            action: ""
-        )
-        history.insert(item, at: 0)
-        if history.count > 24 {
-            history.removeLast(history.count - 24)
+        lastTtfaMs = ans.firstPrefillMs
+        lastTokPerSec = ans.decodeTokensPerSec
+        followupDeadline = Date().addingTimeInterval(config.observationWindowSec)
+        if !didForgetDialogue {
+            pushSessionTurnLocked(user: effectiveQuery, assistant: displayReply, wasInterrupted: false)
+            let item = JarvisHistoryItem(
+                tsLocal: tsStr,
+                source: source,
+                syncedGen: syncedGen,
+                learnedGen: learnedGen,
+                ttfaMs: (ans.firstPrefillMs * 10.0).rounded() / 10.0,
+                transcript: effectiveQuery,
+                reply: displayReply,
+                action: ans.executedAction
+            )
+            history.insert(item, at: 0)
+            if history.count > 24 {
+                history.removeLast(history.count - 24)
+            }
         }
         stateLock.unlock()
 
         let interactiveSources: Set<String> = ["vpio_bargein", "ask_stream", "menubar_text", "hud_console", "hud_duplex", "ptt_audio", "api_ask"]
-        if interactiveSources.contains(source) {
+        if interactiveSources.contains(source) && !didForgetDialogue {
             schedulePassiveDialogueLearningIfEligible(
                 query: effectiveQuery,
                 reply: displayReply,
+                priorTopicHint: priorUserHint,
                 source: source,
-                alreadyLearnedExplicitly: learnDeclarativeUpdate
+                alreadyLearnedExplicitly: learnDeclarativeUpdate || (learnedGen > 0)
             )
         }
 
         return JarvisTurnReport(
             query: effectiveQuery,
-            rawAnswer: ans.text,
+            rawAnswer: ans.rawText,
             cleanAnswer: displayReply,
             capsule: ans.capsule,
             routedSlotCount: ans.routedSlotCount,
@@ -1018,9 +1815,11 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             splitPrefillUsed: ans.splitPrefillUsed,
             planeDegraded: ans.planeDegraded,
             dualHiddenCallCount: ans.dualHiddenCallCount,
-            decodeTokensPerSec: ans.inferOutput.decodeTokensPerSec,
-            totalMs: ans.inferOutput.totalMs,
-            wakeGated: false
+            decodeTokensPerSec: ans.decodeTokensPerSec,
+            totalMs: ans.totalMs,
+            wakeGated: false,
+            executedAction: ans.executedAction,
+            observationSteps: ans.observationStepsCount
         )
     }
 
@@ -1087,6 +1886,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             if dec.wakeOnly {
                 let greeting = "我在，请说。"
                 var firstAudioAt: CFAbsoluteTime? = nil
+                var wakeAudioBytes = 0
                 _ = onTextToken?(greeting)
                 if let ttsSession = self.tts, let audioCb = onAudioChunkInt16 {
                     if onSpeechStart?() != false {
@@ -1099,17 +1899,28 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                             voiceId: resolvedVoice,
                             turnEpoch: turnEpoch,
                             firstAudioAt: &firstAudioAt,
-                            onChunkInt16: audioCb
+                            onChunkInt16: { chunk in
+                                wakeAudioBytes += chunk.count
+                                return audioCb(chunk)
+                            }
                         )
                     }
                 }
                 let ttfaMs = firstAudioAt.map { ($0 - turnStartedAt) * 1000.0 } ?? 0.5
                 stateLock.lock()
-                currentStatus = "STANDBY"
-                speakerRmsNorm = 0.0
-                followupDeadline = Date().addingTimeInterval(30.0)
+                if source == "vpio_bargein" && wakeAudioBytes > 0 && externalSpeakerPlaying {
+                    currentStatus = "SPEAKING"
+                    pendingObservationAfterPlayback = true
+                    playbackFallbackDeadline = Date().addingTimeInterval(min(8.0, Double(wakeAudioBytes) / 48000.0 + 0.8))
+                    followupDeadline = playbackFallbackDeadline.addingTimeInterval(config.observationWindowSec)
+                } else {
+                    currentStatus = micMuted ? "STANDBY" : "OBSERVING"
+                    speakerRmsNorm = 0.0
+                    followupDeadline = Date().addingTimeInterval(config.observationWindowSec)
+                }
                 lastTranscript = rawText
                 lastReply = greeting
+                lastAction = ""
                 lastOverheardTranscript = ""
                 lastTtfaMs = ttfaMs
                 stateLock.unlock()
@@ -1134,23 +1945,26 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
 
         stateLock.lock()
+        pendingObservationAfterPlayback = false
         currentStatus = "THINKING"
         activeReplyPartial = ""
         lastTranscript = effectiveQuery
         lastOverheardTranscript = ""
         let isPrivate = self.privateSession
+        let priorUserHint = self.sessionTurns.last?.user
         stateLock.unlock()
         defer {
             stateLock.lock()
-            if currentStatus == "THINKING" || currentStatus == "SPEAKING" {
+            if currentStatus == "THINKING" || (currentStatus == "SPEAKING" && !pendingObservationAfterPlayback) {
                 currentStatus = "STANDBY"
+                speakerRmsNorm = 0.0
             }
             activeReplyPartial = ""
-            speakerRmsNorm = 0.0
             stateLock.unlock()
         }
 
         var learnedGen: Int32 = 0
+        var didForgetDialogue = false
         if learnDeclarativeUpdate && !isPrivate {
             let rep = try remember(effectiveQuery, topic: topic, source: source, sourceKind: .ownerExplicit)
             learnedGen = rep.syncedGenerationId
@@ -1346,21 +2160,31 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             return keepGoing
         }
 
+        var rawStreamAcc = ""
         let ans: (
-            text: String,
+            rawText: String,
+            spokenText: String,
             capsule: String,
             routedSlotCount: Int32,
             zeroGateActive: Bool,
             splitPrefillUsed: Bool,
             planeDegraded: Bool,
             dualHiddenCallCount: UInt64,
-            inferOutput: ChronosInferOutput
+            firstPrefillMs: Double,
+            totalMs: Double,
+            decodeTokensPerSec: Double,
+            executedAction: String,
+            observationStepsCount: Int
         )
         do {
-            ans = try askBrainWithSystemPromptUnderComputeLock(
+            ans = try runMultiturnObservationLoopUnderComputeLock(
                 effectiveQuery,
+                source: source,
+                isPrivate: isPrivate,
                 maxNewTokens: effectiveMaxTokens,
-                onToken: { [weak self] _, _, piece in
+                learnedGen: &learnedGen,
+                didForgetDialogue: &didForgetDialogue,
+                onVisibleToken: { [weak self] piece in
                     guard let self = self else { return false }
                     if self.currentEpoch() != turnEpoch {
                         queueCond.lock()
@@ -1378,8 +2202,10 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                     if firstTokenAt == nil && !piece.isEmpty {
                         firstTokenAt = CFAbsoluteTimeGetCurrent()
                     }
+                    rawStreamAcc += piece
+                    let cleanPartial = JarvisWakeParser.cleanSpokenReply(rawStreamAcc)
                     self.stateLock.lock()
-                    self.activeReplyPartial += piece
+                    self.activeReplyPartial = cleanPartial
                     self.stateLock.unlock()
 
                     if let textCb = onTextToken, !textCb(piece) {
@@ -1394,6 +2220,18 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                     let readyClauses = clauseStreamer.append(piece)
                     if !readyClauses.isEmpty {
                         return enqueueClausesForTTS(readyClauses)
+                    }
+                    return true
+                },
+                onStepBoundaryBeforeObservation: { [weak self] in
+                    guard let self = self else { return false }
+                    if aborted || self.currentEpoch() != turnEpoch {
+                        return false
+                    }
+                    let stepTail = clauseStreamer.finish()
+                    clauseStreamer.resetPreservingEmittedCount()
+                    if !stepTail.isEmpty {
+                        return enqueueClausesForTTS(stepTail)
                     }
                     return true
                 }
@@ -1424,8 +2262,11 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             ttsDoneSem.wait()
         }
 
-        let clean = JarvisWakeParser.cleanSpokenReply(ans.text)
-        let displayReply = clean.isEmpty ? ans.text.trimmingCharacters(in: .whitespacesAndNewlines) : clean
+        let wasInterrupted = aborted || (self.currentEpoch() != turnEpoch)
+        let clean = ans.spokenText.isEmpty ? JarvisWakeParser.cleanSpokenReply(ans.rawText) : ans.spokenText
+        let displayReply = clean.isEmpty
+            ? (ans.executedAction.isEmpty ? ans.rawText.trimmingCharacters(in: .whitespacesAndNewlines) : "好的，已完成。")
+            : clean
 
         let tsFmt = DateFormatter()
         tsFmt.dateFormat = "HH:mm:ss"
@@ -1437,50 +2278,71 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         } else if let ft = firstTokenAt {
             measuredTtfaMs = (ft - turnStartedAt) * 1000.0
         } else {
-            measuredTtfaMs = ans.inferOutput.prefillMs
+            measuredTtfaMs = ans.firstPrefillMs
         }
 
         refreshCachedTelemetryUnderComputeLock()
 
         stateLock.lock()
-        currentStatus = "STANDBY"
         activeReplyPartial = ""
-        speakerRmsNorm = 0.0
+        if !wasInterrupted && self.currentEpoch() == turnEpoch {
+            if source == "vpio_bargein" && emittedPcmBytes > 0 && externalSpeakerPlaying {
+                currentStatus = "SPEAKING"
+                pendingObservationAfterPlayback = true
+                playbackFallbackDeadline = Date().addingTimeInterval(min(25.0, Double(emittedPcmBytes) / 48000.0 + 1.0))
+                followupDeadline = playbackFallbackDeadline.addingTimeInterval(config.observationWindowSec)
+            } else {
+                pendingObservationAfterPlayback = false
+                speakerRmsNorm = 0.0
+                currentStatus = micMuted ? "STANDBY" : "OBSERVING"
+                followupDeadline = Date().addingTimeInterval(config.observationWindowSec)
+            }
+        } else {
+            pendingObservationAfterPlayback = false
+            speakerRmsNorm = 0.0
+            if currentStatus == "THINKING" || currentStatus == "SPEAKING" {
+                currentStatus = micMuted ? "STANDBY" : "OBSERVING"
+            }
+        }
         lastTranscript = effectiveQuery
         lastReply = displayReply
+        lastAction = ans.executedAction
         lastRoutedCapsule = ans.capsule
         lastRoutedSlots = ans.routedSlotCount
         lastTtfaMs = measuredTtfaMs
-        lastTokPerSec = ans.inferOutput.decodeTokensPerSec
-        followupDeadline = Date().addingTimeInterval(30.0)
-        let item = JarvisHistoryItem(
-            tsLocal: tsStr,
-            source: source,
-            syncedGen: syncedGen,
-            learnedGen: learnedGen,
-            ttfaMs: (measuredTtfaMs * 10.0).rounded() / 10.0,
-            transcript: effectiveQuery,
-            reply: displayReply,
-            action: ""
-        )
-        history.insert(item, at: 0)
-        if history.count > 24 {
-            history.removeLast(history.count - 24)
+        lastTokPerSec = ans.decodeTokensPerSec
+        if !didForgetDialogue {
+            pushSessionTurnLocked(user: effectiveQuery, assistant: displayReply, wasInterrupted: wasInterrupted)
+            let item = JarvisHistoryItem(
+                tsLocal: tsStr,
+                source: source,
+                syncedGen: syncedGen,
+                learnedGen: learnedGen,
+                ttfaMs: (measuredTtfaMs * 10.0).rounded() / 10.0,
+                transcript: effectiveQuery,
+                reply: wasInterrupted && !displayReply.isEmpty ? "\(displayReply)（已打断）" : displayReply,
+                action: ans.executedAction
+            )
+            history.insert(item, at: 0)
+            if history.count > 24 {
+                history.removeLast(history.count - 24)
+            }
         }
         stateLock.unlock()
 
-        if !aborted && self.currentEpoch() == turnEpoch {
+        if !wasInterrupted && !didForgetDialogue {
             schedulePassiveDialogueLearningIfEligible(
                 query: effectiveQuery,
                 reply: displayReply,
+                priorTopicHint: priorUserHint,
                 source: source,
-                alreadyLearnedExplicitly: learnDeclarativeUpdate
+                alreadyLearnedExplicitly: learnDeclarativeUpdate || (learnedGen > 0)
             )
         }
 
         return JarvisTurnReport(
             query: effectiveQuery,
-            rawAnswer: ans.text,
+            rawAnswer: ans.rawText,
             cleanAnswer: displayReply,
             capsule: ans.capsule,
             routedSlotCount: ans.routedSlotCount,
@@ -1488,9 +2350,11 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             splitPrefillUsed: ans.splitPrefillUsed,
             planeDegraded: ans.planeDegraded,
             dualHiddenCallCount: ans.dualHiddenCallCount,
-            decodeTokensPerSec: ans.inferOutput.decodeTokensPerSec,
+            decodeTokensPerSec: ans.decodeTokensPerSec,
             totalMs: (CFAbsoluteTimeGetCurrent() - turnStartedAt) * 1000.0,
-            wakeGated: false
+            wakeGated: false,
+            executedAction: ans.executedAction,
+            observationSteps: ans.observationStepsCount
         )
     }
 
@@ -1832,6 +2696,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
     public func healthJSONObject() -> [String: Any] {
         stateLock.lock()
+        refreshObservationExpiryLocked()
         let lc = currentLifecycle
         let st = currentStatus
         let gen = syncedGen
@@ -1860,9 +2725,11 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public func statusJSONObject() -> [String: Any] {
         stateLock.lock()
         defer { stateLock.unlock() }
+        refreshObservationExpiryLocked()
 
         let remFollowup = max(0.0, followupDeadline.timeIntervalSinceNow)
         let hideText = (disclosureMode == "METRICS_ONLY") || privateSession
+        let sessionTurnCount = sessionTurns.count
 
         let histObjs: [[String: Any]] = hideText ? [] : history.map { h in
             [
@@ -1885,6 +2752,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "本地模型：\(modelShortName)（\(accelLabel) · \(cachedDeviceName)）",
             "记忆：近期记忆 \(cachedActiveHotSlots) 条 · 历史记录 \(cachedColdRecordCount) 条 · 已更新 \(syncedGen) 次",
             "记忆核对：快速核对 \(cachedTier1Calls) 次 · 深度核对 \(cachedTier2Calls) 次 · 外部不可信信息篡改个人记忆 \(cachedUntrustedOverwriteLeaks) 次",
+            "自省与回放：自省同步 \(selfInteroceptionUpdates) 次 · 闲时回放巩固 \(idleReplayRuns) 次（重解释旧经历 \(reinterpretedColdTotal) 条 · 归并记忆 \(consolidatedSlotsTotal) 条）",
             "隐私：对话与记忆全部加密保存在本机，不上传云端",
         ]
         _ = (cachedMaxHotSlots, cachedHasV9ek, cachedTier2GenTokens)
@@ -1909,7 +2777,10 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "disclosure_mode": disclosureMode,
             "disclosure_remaining_s": 1800,
             "disclosure_pending_mode": "",
+            "observing": (currentStatus == "OBSERVING"),
+            "observation_remaining_s": (remFollowup * 10.0).rounded() / 10.0,
             "followup_remaining_s": (remFollowup * 10.0).rounded() / 10.0,
+            "session_turns": sessionTurnCount,
             "mic_rms": micRmsNorm,
             "speaker_rms": speakerRmsNorm,
             "bg_rms": bgRms,
@@ -1923,7 +2794,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "asr_ready": hasASR,
             "tts_ready": hasTTS,
             "vlm_ready": hasVLM,
-            "active_tools": 0,
+            "active_tools": 5 + customActionTools.count,
             "last_asr_ms": (lastAsrMs * 10.0).rounded() / 10.0,
             "last_ttfa_ms": (lastTtfaMs * 10.0).rounded() / 10.0,
             "last_tok_per_s": (lastTokPerSec * 10.0).rounded() / 10.0,
@@ -1932,6 +2803,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "last_routed_capsule": (disclosureMode == "LAB_SHOWCASE" && !privateSession) ? lastRoutedCapsule : "",
             "last_transcript": hideText ? "" : lastTranscript,
             "last_reply": hideText ? "" : lastReply,
+            "last_action": hideText ? "" : lastAction,
             "last_overheard_transcript": hideText ? "" : lastOverheardTranscript,
             "active_reply_partial": hideText ? "" : activeReplyPartial,
             "active_turn_routed_slots": lastRoutedSlots,
@@ -1949,6 +2821,13 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                 "external_untrusted_overwrite_leaks": cachedUntrustedOverwriteLeaks,
                 "dual_hidden_call_count": cachedDualHiddenCalls,
             ],
+            "idle_replay": [
+                "runs": idleReplayRuns,
+                "last_phase": lastReplayPhase,
+                "reinterpreted_cold_total": reinterpretedColdTotal,
+                "consolidated_slots_total": consolidatedSlotsTotal,
+                "self_interoception_updates": selfInteroceptionUpdates,
+            ],
             "history": histObjs,
         ]
     }
@@ -1956,9 +2835,27 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public func applyConfigPatch(_ obj: [String: Any]) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if let m = obj["mic_muted"] as? Bool { micMuted = m }
-        if let w = obj["require_wake_word"] as? Bool { requireWakeWord = w }
-        if let p = obj["private_session"] as? Bool { privateSession = p }
+        if let m = obj["mic_muted"] as? Bool {
+            micMuted = m
+            if m && currentStatus == "OBSERVING" {
+                currentStatus = "STANDBY"
+            }
+        }
+        if let w = obj["require_wake_word"] as? Bool {
+            requireWakeWord = w
+            if w {
+                followupDeadline = .distantPast
+                if currentStatus == "OBSERVING" {
+                    currentStatus = "STANDBY"
+                }
+            }
+        }
+        if let p = obj["private_session"] as? Bool {
+            if privateSession != p {
+                sessionTurns.removeAll()
+            }
+            privateSession = p
+        }
         if let pr = obj["proactive_enabled"] as? Bool { proactiveEnabled = pr }
         if let spk = obj["speaker"] as? String, !spk.isEmpty { speaker = spk }
         if let ww = obj["wake_word"] as? String, !ww.isEmpty { wakeWord = ww }
@@ -1971,6 +2868,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     public func updateAudioMeter(_ obj: [String: Any]) -> [String: Any] {
         stateLock.lock()
         defer { stateLock.unlock() }
+        let now = Date()
         if let mr = (obj["mic_rms"] as? NSNumber)?.doubleValue, mr.isFinite {
             micRmsNorm = min(1.0, max(0.0, mr / 32768.0))
         }
@@ -1980,17 +2878,52 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         if let bg = (obj["bg_rms"] as? NSNumber)?.doubleValue, bg.isFinite, bg >= 0.0 {
             bgRms = bg
         }
-        if let rec = obj["recording"] as? Bool {
-            if rec && currentStatus == "STANDBY" {
-                currentStatus = "LISTENING"
-            } else if !rec && currentStatus == "LISTENING" {
-                currentStatus = "STANDBY"
+        if let spk = obj["speaking"] as? Bool {
+            if spk {
+                externalSpeakerPlaying = true
+                if currentStatus == "OBSERVING" || currentStatus == "STANDBY" {
+                    if pendingObservationAfterPlayback {
+                        currentStatus = "SPEAKING"
+                    }
+                }
+            } else {
+                let wasPlaying = externalSpeakerPlaying || pendingObservationAfterPlayback
+                externalSpeakerPlaying = false
+                if wasPlaying {
+                    pendingObservationAfterPlayback = false
+                    speakerRmsNorm = 0.0
+                    if currentStatus == "SPEAKING" || currentStatus == "STANDBY" || currentStatus == "OBSERVING" {
+                        if !micMuted {
+                            currentStatus = "OBSERVING"
+                            followupDeadline = now.addingTimeInterval(config.observationWindowSec)
+                        } else {
+                            currentStatus = "STANDBY"
+                        }
+                    }
+                }
             }
         }
-        let remFollowup = max(0.0, followupDeadline.timeIntervalSinceNow)
+        if let rec = obj["recording"] as? Bool {
+            if rec {
+                lastInteractionAt = now
+            }
+            if rec && (currentStatus == "STANDBY" || currentStatus == "OBSERVING") {
+                pendingObservationAfterPlayback = false
+                currentStatus = "LISTENING"
+            } else if !rec && currentStatus == "LISTENING" {
+                if !micMuted && now < followupDeadline {
+                    currentStatus = "OBSERVING"
+                } else {
+                    currentStatus = "STANDBY"
+                }
+            }
+        }
+        refreshObservationExpiryLocked(now: now)
+        let remFollowup = max(0.0, followupDeadline.timeIntervalSince(now))
         return [
             "ok": true,
             "mic_muted": micMuted,
+            "observing": (currentStatus == "OBSERVING"),
             "wake_gated": requireWakeWord && remFollowup <= 0.1,
         ]
     }

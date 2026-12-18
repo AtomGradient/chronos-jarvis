@@ -280,6 +280,19 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
         case ("GET", "/api/status"):
             Self.writeJSON(fd: fd, object: engine.statusJSONObject())
 
+        case ("GET", "/api/introspect"):
+            do {
+                let rawJson = try engine.introspectMemory(includeCold: true, limit: 32)
+                if let d = rawJson.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: d) {
+                    Self.writeJSON(fd: fd, object: ["ok": true, "introspection": parsed])
+                } else {
+                    Self.writeJSON(fd: fd, object: ["ok": true, "introspection_raw": rawJson])
+                }
+            } catch {
+                Self.writeJSON(fd: fd, status: 500, object: ["ok": false, "error": error.localizedDescription])
+            }
+
         case ("GET", "/api/levels"):
             Self.writeJSON(fd: fd, object: engine.levelsJSONObject())
 
@@ -380,6 +393,8 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                     "query": turn.query,
                     "answer": turn.cleanAnswer,
                     "raw_answer": turn.rawAnswer,
+                    "action": turn.executedAction,
+                    "observation_steps": turn.observationSteps,
                     "routed_slot_count": turn.routedSlotCount,
                     "zero_gate_active": turn.zeroGateActive,
                     "split_prefill_used": turn.splitPrefillUsed,
@@ -428,10 +443,11 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                         onTextToken: { piece in
                             partialText += piece
                             let cleanPartial = JarvisWakeParser.cleanSpokenReply(partialText)
+                            if cleanPartial.isEmpty { return true }
                             return Self.writeSSEEvent(fd: fd, object: [
                                 "type": "delta",
                                 "delta": piece,
-                                "partial": cleanPartial.isEmpty ? partialText : cleanPartial,
+                                "partial": cleanPartial,
                             ])
                         },
                         onSpeechStart: { true },
@@ -455,10 +471,11 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                         onToken: { piece in
                             partialText += piece
                             let cleanPartial = JarvisWakeParser.cleanSpokenReply(partialText)
+                            if cleanPartial.isEmpty { return true }
                             return Self.writeSSEEvent(fd: fd, object: [
                                 "type": "delta",
                                 "delta": piece,
-                                "partial": cleanPartial.isEmpty ? partialText : cleanPartial,
+                                "partial": cleanPartial,
                             ])
                         }
                     )
@@ -468,6 +485,8 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                     "ok": true,
                     "query": turn.query,
                     "answer": turn.cleanAnswer,
+                    "action": turn.executedAction,
+                    "observation_steps": turn.observationSteps,
                     "routed_slot_count": turn.routedSlotCount,
                     "zero_gate_active": turn.zeroGateActive,
                     "wake_gated": turn.wakeGated,
@@ -643,12 +662,24 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                 }
             }
 
+        case ("POST", "/api/session/clear"):
+            let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+            let clearHist = (obj["clear_history"] as? Bool) ?? true
+            engine.clearSessionDialogue(clearUIHistory: clearHist)
+            Self.writeJSON(fd: fd, object: ["ok": true])
+
         case ("POST", "/idle_consolidate"):
             let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
             let phase = (obj["phase"] as? NSNumber)?.int32Value ?? 2
             do {
-                try engine.idleConsolidate(phaseLevel: phase)
-                Self.writeJSON(fd: fd, object: ["ok": true])
+                let out = try engine.idleConsolidate(phaseLevel: phase)
+                Self.writeJSON(fd: fd, object: [
+                    "ok": true,
+                    "phase_level": out.phaseLevel,
+                    "reinterpreted_cold_count": out.reinterpretedColdCount,
+                    "consolidated_slot_count": out.consolidatedSlotCount,
+                    "synced_gen": engine.syncedGen,
+                ])
             } catch {
                 Self.writeJSON(fd: fd, status: 500, object: ["ok": false, "error": error.localizedDescription])
             }

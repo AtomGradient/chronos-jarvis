@@ -455,6 +455,7 @@ do {
         print(String(decoding: js, as: UTF8.self))
     default: // daemon
         let engine = try JarvisAgentEngine(config: makeEngineConfig(opts))
+        engine.startAutonomousIdleMaintenance()
         let hudPath = resolveDefaultHudPath(opts.hudHtml)
         let server = JarvisLocalHTTPServer(
             engine: engine,

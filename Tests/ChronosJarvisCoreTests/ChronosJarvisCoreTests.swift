@@ -198,4 +198,126 @@ final class ChronosJarvisCoreTests: XCTestCase {
         XCTAssertFalse(earlyClauses.joined().contains("internal"))
         XCTAssertTrue(earlyClauses.joined().contains("第二句也准备好了"))
     }
+
+    func testMultiturnPromptAndActionObservationLoopProtocol() {
+        // 1. Action extraction ignores internal <think> blocks and parses both <action> and <tool_call>
+        let rawWithAction = """
+        <think>Maybe call fake_tool: <action>{"tool":"ignored_in_think","x":1}</action></think>
+        好的，已经帮您记下下周三上午十点的评审。<action>{"tool":"remember_fact","fact":"下周三上午十点评审","topic":"schedule"}</action>
+        <tool_call>{"name":"set_speaker","arguments":{"speaker":"vivian"}}</tool_call>
+        """
+        let calls = JarvisWakeParser.extractActionCalls(rawWithAction)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls[0].tool, "remember_fact")
+        XCTAssertEqual(calls[0].argumentsObject()["fact"] as? String, "下周三上午十点评审")
+        XCTAssertEqual(calls[1].tool, "set_speaker")
+        XCTAssertEqual(calls[1].argumentsObject()["speaker"] as? String, "vivian")
+        XCTAssertEqual(JarvisWakeParser.cleanSpokenReply(rawWithAction), "好的，已经帮您记下下周三上午十点的评审。")
+        XCTAssertEqual(JarvisWakeParser.cleanSpokenReply("<done/>"), "")
+
+        // 2. Incremental streamer suppresses <action>, <observation>, and <done/> across arbitrary token splits
+        var streamer = JarvisIncrementalClauseStreamer()
+        var spokenOut: [String] = []
+        for tok in ["好的，日程已记好。", "<act", "ion>{\"tool\":\"remember_fact\"}</action>", "<do", "ne/>"] {
+            spokenOut.append(contentsOf: streamer.append(tok))
+        }
+        spokenOut.append(contentsOf: streamer.finish())
+        XCTAssertEqual(spokenOut, ["好的，日程已记好。"])
+
+        // 3. Qwen3.5/3.8 ChatML multi-turn + <observation> continuation composition
+        let qwenTemplate = "<|im_start|>system\nYou are a helpful assistant.\n[RECORD] 偏好美式咖啡\n<|im_end|>\n<|im_start|>user\n需要。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        let prior: [JarvisDialogueTurn] = [
+            JarvisDialogueTurn(user: "讲个简单的笑话。", assistant: "为什么数学书很忧郁？因为它有太多问题。"),
+            JarvisDialogueTurn(user: "不好笑。", assistant: "那需要我再换一个试试吗？"),
+        ]
+        let obsStep = JarvisObservationStep(
+            assistantRaw: "<action>{\"tool\":\"inspect_memory\",\"query\":\"咖啡\"}</action>",
+            observationText: "<observation>[{\"ok\":true}]</observation>"
+        )
+        let qwenPrompt = JarvisAgentEngine.composeMultiturnPrompt(
+            singleTurnTemplate: qwenTemplate,
+            query: "需要。",
+            agentName: "贾维斯",
+            systemPrompt: JarvisEngineConfig.defaultPlainSpokenSystemPrompt,
+            actionInstruction: "动作规则",
+            priorTurns: prior,
+            observationSteps: [obsStep]
+        )
+        XCTAssertTrue(qwenPrompt.hasPrefix("<|im_start|>system\n你是贾维斯。"))
+        XCTAssertTrue(qwenPrompt.contains("[RECORD] 偏好美式咖啡"))
+        XCTAssertTrue(qwenPrompt.contains("<|im_start|>user\n讲个简单的笑话。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n为什么数学书很忧郁？因为它有太多问题。<|im_end|>\n"))
+        XCTAssertTrue(qwenPrompt.contains("<|im_start|>user\n不好笑。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n那需要我再换一个试试吗？<|im_end|>\n"))
+        XCTAssertTrue(qwenPrompt.contains("<|im_start|>user\n需要。<|im_end|>\n"))
+        XCTAssertTrue(qwenPrompt.contains("<observation>[{\"ok\":true}]</observation>"))
+        XCTAssertTrue(qwenPrompt.hasSuffix("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+
+        // 4. Gemma-4 <|turn> multi-turn + <observation> continuation composition
+        let gemmaTemplate = "<bos><|turn>user\n已知个人记忆：偏好美式咖啡\n请回答：继续<turn|>\n<|turn>model\n"
+        let gemmaPrompt = JarvisAgentEngine.composeMultiturnPrompt(
+            singleTurnTemplate: gemmaTemplate,
+            query: "继续",
+            agentName: "贾维斯",
+            systemPrompt: "纯文本口语",
+            actionInstruction: "",
+            priorTurns: [JarvisDialogueTurn(user: "介绍美国历史", assistant: "美国独立于1776年（播报途中被用户打断）", wasInterrupted: true)],
+            observationSteps: [obsStep]
+        )
+        XCTAssertTrue(gemmaPrompt.contains("介绍美国历史<turn|>\n<|turn>model\n美国独立于1776年（播报途中被用户打断）<turn|>\n"))
+        XCTAssertTrue(gemmaPrompt.contains("已知个人记忆：偏好美式咖啡"))
+        XCTAssertTrue(gemmaPrompt.contains("<observation>[{\"ok\":true}]</observation>"))
+        XCTAssertTrue(gemmaPrompt.hasSuffix("<|turn>model\n"))
+    }
+
+    func testContinualLearningIntrospectionReplayAndObservationRouting() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("chronos_jarvis_replay_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let learn = try ChronosLearnSession(maxHotSlots: 32)
+        defer { learn.close() }
+
+        _ = try learn.ingestExperienceV2(
+            ExperienceV2(
+                source: "owner",
+                sourceKind: .ownerExplicit,
+                observedAtUtc: "2026-12-18T10:00:00Z",
+                topic: "coffee_pref",
+                text: "平时早上喜欢喝热美式咖啡，不加糖。"
+            )
+        )
+
+        // 1. Endogenous self-interoception (`S_self` in H)
+        let upd = try learn.syncInteroception(
+            nowUtcIso: "2026-12-18T10:05:00Z",
+            thermalLoad: 0.2,
+            memoryPressure: 0.1,
+            batteryLevel: 1.0
+        )
+        XCTAssertGreaterThanOrEqual(upd, 0)
+
+        // 2. Structured memory introspection (`chronos_learn_introspect`)
+        let introspectJSON = try learn.introspect(includeCold: true, limit: 16)
+        XCTAssertTrue(introspectJSON.contains("热美式咖啡"))
+
+        // 3. Quiet-Wake SWR (phase 1) & Deep-Idle SWS (phase 2) replay consolidation
+        let r1 = try learn.replay(nowUtcIso: "2026-12-18T10:10:00Z", phaseLevel: 1)
+        XCTAssertEqual(r1.phaseLevel, 1)
+        let r2 = try learn.replay(nowUtcIso: "2026-12-18T10:20:00Z", phaseLevel: 2)
+        XCTAssertEqual(r2.phaseLevel, 2)
+
+        // 4. Native observation-conditioned re-routing (`priorToolCall` + `toolObservation`)
+        let routed = try learn.routeReadoutV2(
+            query: "早上的饮品安排",
+            options: ChronosLearnRouteOptions(
+                routeMode: .auto,
+                maxSlots: 4,
+                neighborHops: 1,
+                priorToolCall: "inspect_memory",
+                toolObservation: "{\"matched\":\"咖啡偏好\"}"
+            )
+        )
+        XCTAssertGreaterThanOrEqual(routed.routedSlotCount, 1)
+        XCTAssertTrue(routed.capsule.contains("热美式咖啡"))
+    }
 }

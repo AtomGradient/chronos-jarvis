@@ -360,8 +360,8 @@ final class ScreenEdgeGlowController {
             staticTag = "DYN_SPEAK"; color = V9Palette.warm
             lineWidth = 2.6 + (reduceMotion ? 0.6 : 5.2 * envSpk)
             alpha = reduceMotion ? 0.32 : (0.36 + 0.48 * envSpk)
-        } else if requireWake && followupRem > 0.2 {
-            staticTag = "FOLLOWUP"; color = V9Palette.cyan; lineWidth = 2.0; alpha = 0.22
+        } else if status == "OBSERVING" || (requireWake && followupRem > 0.2) {
+            staticTag = "OBSERVING"; color = V9Palette.cyan; lineWidth = 2.2; alpha = 0.28
         } else if requireWake {
             staticTag = "WAKE_GATED"; color = V9Palette.slate; lineWidth = 1.5; alpha = 0.12
         }
@@ -966,7 +966,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             "speak": speak,
             "stream_audio": speak,
             "bypass_wake": true,
-            "max_tokens": 160,
+            "max_tokens": 220,
             "source": source,
         ]
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return }
@@ -1131,7 +1131,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let fps = Self.kAnimFps
         let dt: CGFloat = 1.0 / fps
         if panel.isVisible && !isMuted && currentLifecycle == "READY" { pollFastLevelsIfNeeded() }
-        let micActive = !isMuted && (currentStatus == "LISTENING" || (currentStatus == "STANDBY" && rawMicRms >= 0.008))
+        let micActive = !isMuted && (currentStatus == "LISTENING" || ((currentStatus == "STANDBY" || currentStatus == "OBSERVING") && rawMicRms >= 0.008))
         envMic = stepEnvelope(current: envMic, target: micActive ? rmsToNormDB(rawMicRms) : 0.0, dt: dt, attack: 0.05, release: 0.18)
         envSpk = stepEnvelope(current: envSpk, target: (currentStatus == "SPEAKING") ? rmsToNormDB(rawSpkRms) : 0.0, dt: dt, attack: 0.05, release: 0.25)
         let period: CGFloat = (currentStatus == "THINKING" && activeElapsedMs <= 5000) ? 2.4 : 3.2
@@ -1188,11 +1188,13 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         else if currentStatus == "LISTENING" { sym = "waveform.circle.fill" }
         else if currentStatus == "THINKING" { sym = "sparkles" }
         else if currentStatus == "SPEAKING" { sym = "speaker.wave.2.circle.fill" }
+        else if currentStatus == "OBSERVING" { sym = "waveform.badge.magnifyingglass" }
         else if requireWakeWord && followupRem <= 0.2 { sym = "circle.dashed" }
         else { sym = "waveform.circle" }
         guard force || sym != lastIconSym else { return }
         lastIconSym = sym; lastIconUpd = now
-        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: agentName) {
+        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: agentName)
+            ?? NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: agentName) {
             img.isTemplate = true; btn.image = img; btn.title = ""
         }
     }
@@ -1447,7 +1449,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
                 let prevStatus = self.currentStatus
                 self.currentLifecycle = lc; self.currentStatus = st; self.isMuted = muted
-                if !self.panel.isVisible && !muted && (prevStatus == "STANDBY" || prevStatus == "MUTED") && (st == "LISTENING" || st == "THINKING") {
+                if !self.panel.isVisible && !muted && (prevStatus == "STANDBY" || prevStatus == "OBSERVING" || prevStatus == "MUTED") && (st == "LISTENING" || st == "THINKING") {
                     self.showPanel(mode: .capsuleL1a, focusInput: false)
                 }
                 self.requireWakeWord = reqWake; self.privateSession = priv; self.lastSecretRedacted = secRed
@@ -1465,6 +1467,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     else if actElapsed < 5000 { headline = actSlots > 0 ? "正在查找 \(actSlots) 条相关记录…" : "正在思考…" }
                     else { let s = actElapsed / 1000; headline = actSlots > 0 ? "正在查找 \(actSlots) 条相关记录 · 已 \(s) 秒" : "还在想，长问题需要多一点时间 · 已 \(s) 秒" }
                 } else if st == "SPEAKING" { headline = "正在回答"; headCol = V9Palette.warm }
+                else if st == "OBSERVING" { headline = String(format: "观察中 · 还有其他需要请直接说 (%.0fs)", ceil(max(1.0, fu))); headCol = V9Palette.cyan }
                 else if reqWake && fu > 0.2 { headline = String(format: "可以直接接着说 · %.0f 秒", ceil(fu)); headCol = V9Palette.cyan }
                 else if reqWake { headline = "待命中 · 喊「\(wakeShown)」叫我"; headCol = V9Palette.slate }
                 else { headline = "在听"; headCol = V9Palette.cyan }

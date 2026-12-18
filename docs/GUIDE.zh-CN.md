@@ -100,7 +100,7 @@ swift run -c release chronos-jarvis-daemon \
 
 ## Python 与 C/C++ SDK 示例
 
-### Python（`chronos-learn` + `chronos-infer` 0.6.16）
+### Python（`chronos-learn` + `chronos-infer` 0.6.17）
 
 ```bash
 python3 -m venv .venv
@@ -115,12 +115,12 @@ python3 python/jarvis_py_agent.py \
   --state-dir "$PWD/state_py_demo"
 ```
 
-### C/C++（`chronos_learn.h` + `chronos_infer.h` 0.6.16）
+### C/C++（`chronos_learn.h` + `chronos_infer.h` 0.6.17）
 
 ```bash
-curl -fsSL -O https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16/chronos-sdk-cli-v0.6.16-macos-arm64.tar.gz
-tar -xzf chronos-sdk-cli-v0.6.16-macos-arm64.tar.gz
-SDK_ROOT="$PWD/chronos-sdk-cli-v0.6.16-macos-arm64"
+curl -fsSL -O https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.17/chronos-sdk-cli-v0.6.17-macos-arm64.tar.gz
+tar -xzf chronos-sdk-cli-v0.6.17-macos-arm64.tar.gz
+SDK_ROOT="$PWD/chronos-sdk-cli-v0.6.17-macos-arm64"
 
 mkdir -p ./build
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
@@ -135,13 +135,13 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
 
 ## 目录结构
 
-- `Package.swift` — SwiftPM 包配置，依赖 `AtomGradient/chronos-kit`（`0.6.16`）。
+- `Package.swift` — SwiftPM 包配置，依赖 `AtomGradient/chronos-kit`（`0.6.17`）。
 - `Sources/ChronosJarvisCore/` — 核心引擎、唤醒词/回复解析器与 `127.0.0.1` HTTP 服务。
 - `Sources/ChronosJarvisDaemon/` — 命令行单步操作、REPL、`--demo-memory` 与常驻服务入口。
 - `Sources/ChronosJarvisMenuBar/` — macOS 菜单栏界面与 `⌃⌥Space` 全局热键客户端。
 - `Native/jarvis_bargein_daemon.cpp` — macOS CoreAudio `VoiceProcessingIO` 回声消除打断与键盘声抑制守护进程。
 - `Native/jarvis_public_cabi_smoke.cpp` — `libchronos_learn` 与 `libchronos_infer` C/C++ 最小调用示例。
 - `Web/jarvis_hud.html` — 本地浏览器控制台页面。
-- `python/` — 基于 PyPI `chronos-learn==0.6.16` 与 `chronos-infer==0.6.16` 的 Python 版客户端。
+- `python/` — 基于 PyPI `chronos-learn==0.6.17` 与 `chronos-infer==0.6.17` 的 Python 版客户端。
 - `scripts/` — `fetch_models.py`（带 SHA-256 校验的模型下载工具）与 `build_macos_app.sh`（`Jarvis.app` 打包脚本）。
 - `Tests/ChronosJarvisCoreTests/` — SwiftPM 单元测试。

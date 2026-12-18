@@ -121,7 +121,7 @@ public struct JarvisHistoryItem: Sendable, Codable, Equatable {
     }
 }
 
-/// Pure public-SDK (`ChronosKit v0.6.16+`) macOS Sovereign Resident Agent Engine.
+/// Pure public-SDK (`ChronosKit v0.6.17+`) macOS Sovereign Resident Agent Engine.
 ///
 /// Uses zero private Chronos headers:
 /// - `ChronosBrain` (`ChronosLearnSession` + `ChronosInferSession` + `0x100 VSP1` latent slow arbiter + `.v9ek` fast kernel)
@@ -634,7 +634,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             )
         } catch let nsErr as NSError where nsErr.domain == ChronosVLMSession.errorDomain && nsErr.code > 0 {
             #if canImport(ChronosInferC)
-            // ChronosInferKit v0.6.16 checks `rc != 0` instead of `rc < 0` on `v9_vlm_capture_visual_hidden_f32`
+            // ChronosInferKit v0.6.17 checks `rc != 0` instead of `rc < 0` on `v9_vlm_capture_visual_hidden_f32`
             // (which returns positive `t_vis` on success after populating the vision cache). Complete the Plane A2 tap directly:
             guard let vlmSession = brain.vlm,
                   let rawPtr = Mirror(reflecting: vlmSession).children.first(where: { $0.label == "session" })?.value as? OpaquePointer else {
@@ -1142,13 +1142,15 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
     public func healthJSONObject() -> [String: Any] {
         stateLock.lock()
+        let lc = currentLifecycle
         let st = currentStatus
         let gen = syncedGen
         stateLock.unlock()
         return [
             "ok": true,
             "sdk": "ChronosKit",
-            "version": "0.6.16",
+            "version": "0.6.17",
+            "lifecycle": lc,
             "status": st,
             "synced_gen": gen,
         ]
@@ -1186,7 +1188,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         }
 
         let summaryLines = [
-            "SDK: ChronosKit v0.6.16 (H/C ⊥ E_m, Capsule Format=3 Anti-Bleed)",
+            "SDK: ChronosKit v0.6.17 (H/C ⊥ E_m, Capsule Format=3 Anti-Bleed)",
             "LLM: \(config.modelIdOrPath) (\(cachedBackendName) · \(cachedDeviceName))",
             "Memory: Gen #\(syncedGen) · Hot Slots=\(cachedActiveHotSlots)/\(cachedMaxHotSlots) · Cold Records=\(cachedColdRecordCount)",
             "Epistemic: .v9ek=\(cachedHasV9ek ? "ON" : "OFF") · Tier-1=\(cachedTier1Calls) · Tier-2 VSP1=\(cachedTier2Calls) (gen_tok=\(cachedTier2GenTokens))",
@@ -1194,7 +1196,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
         return [
             "ok": true,
-            "sdk_version": "0.6.16",
+            "sdk_version": "0.6.17",
             "agent_name": agentName,
             "wake_word": wakeWord,
             "speaker": speaker,
@@ -1221,7 +1223,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             "cold_total": cachedColdRecordCount,
             "hot_sha256": hotSha256,
             "backend": cachedBackendName,
-            "execution_mode": "ChronosKit-v0.6.16",
+            "execution_mode": "ChronosKit-v0.6.17",
             "node": cachedDeviceName,
             "asr_ready": hasASR,
             "tts_ready": hasTTS,

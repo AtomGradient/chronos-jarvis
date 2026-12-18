@@ -252,7 +252,7 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
             if let path = hudHtmlPath, let htmlData = try? Data(contentsOf: URL(fileURLWithPath: path)) {
                 Self.writeHTTPResponse(fd: fd, status: 200, contentType: "text/html; charset=utf-8", body: htmlData)
             } else {
-                let fallback = Data("<html><body><h2>Chronos Jarvis v0.6.16 Running</h2><p>GET /api/status</p></body></html>".utf8)
+                let fallback = Data("<html><body><h2>Chronos Jarvis v0.6.17 Running</h2><p>GET /api/status</p></body></html>".utf8)
                 Self.writeHTTPResponse(fd: fd, status: 200, contentType: "text/html; charset=utf-8", body: fallback)
             }
 

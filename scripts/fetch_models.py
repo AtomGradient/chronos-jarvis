@@ -29,7 +29,7 @@ import urllib.request
 HF_BASE_URL = "https://huggingface.co/AtomGradient"
 HF_BASE = HF_BASE_URL
 MODELSCOPE_BASE_URL = "https://modelscope.cn/models/AtomGradIent"
-DEFAULT_RELEASE_BASE = "https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16"
+DEFAULT_RELEASE_BASE = "https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.17"
 V9EK_URL = f"{DEFAULT_RELEASE_BASE}/chronos_epistemic_fast_kernel.v9ek"
 V9EK_FILENAME = "chronos_epistemic_fast_kernel.v9ek"
 V9EK_MAGIC = b"V9EK"
@@ -97,7 +97,7 @@ def download_url(url: str, dst: Path) -> None:
     if dst.is_symlink():
         dst.unlink()
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
-    req = urllib.request.Request(url, headers={"User-Agent": "chronos-jarvis-fetcher/0.6.16"})
+    req = urllib.request.Request(url, headers={"User-Agent": "chronos-jarvis-fetcher/0.6.17"})
     with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
         shutil.copyfileobj(resp, out)
     os.replace(tmp, dst)
@@ -292,7 +292,7 @@ def fetch_model(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Anonymous Chronos v0.6.16 model fetcher")
+    ap = argparse.ArgumentParser(description="Anonymous Chronos v0.6.17 model fetcher")
     ap.add_argument("--model", action="append", required=True, help="Model ID or slug (repeatable)")
     ap.add_argument("--cache-dir", default=str(Path.home() / ".cache" / "chronos" / "models"))
     ap.add_argument("--reuse-weights-from", action="append", default=[], help="Optional local cache directory to hard-link verified .safetensors shards from")

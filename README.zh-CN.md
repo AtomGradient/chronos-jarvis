@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-基于 [Chronos SDK 0.6.16](https://github.com/AtomGradient/chronos-kit) 构建的 macOS 本地常驻助手。在 Apple Silicon Metal 上本地运行语言模型，支持跨进程重启的加密持久记忆、macOS 原生菜单栏应用（`⌃⌥Space` 快捷键对讲）、CoreAudio 硬件回声消除语音打断，以及可选的语音与图像模型挂载。
+基于 [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit) 构建的 macOS 本地常驻助手。在 Apple Silicon Metal 上本地运行语言模型，支持跨进程重启的加密持久记忆、macOS 原生菜单栏应用（`⌃⌥Space` 快捷键对讲）、CoreAudio 硬件回声消除语音打断，以及可选的语音与图像模型挂载。
 
 ## 环境要求
 

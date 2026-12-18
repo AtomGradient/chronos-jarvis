@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 AtomGradient. All rights reserved.
  *
- * Chronos Jarvis — Pure Public Dual-Library C ABI Verification (`chronos_learn.h` + `chronos_infer.h` v0.6.16)
+ * Chronos Jarvis — Pure Public Dual-Library C ABI Verification (`chronos_learn.h` + `chronos_infer.h` v0.6.17)
  *
- * Demonstrates zero private header dependency: links ONLY against the published `v0.6.16`
+ * Demonstrates zero private header dependency: links ONLY against the published `v0.6.17`
  * `libchronos_learn` and `libchronos_infer` C ABI headers and shared/static libraries.
  */
 #include "chronos_infer.h"

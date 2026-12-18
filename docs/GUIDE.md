@@ -100,7 +100,7 @@ swift run -c release chronos-jarvis-daemon \
 
 ## Python and C/C++ SDK Examples
 
-### Python (`chronos-learn` + `chronos-infer` 0.6.16)
+### Python (`chronos-learn` + `chronos-infer` 0.6.17)
 
 ```bash
 python3 -m venv .venv
@@ -115,12 +115,12 @@ python3 python/jarvis_py_agent.py \
   --state-dir "$PWD/state_py_demo"
 ```
 
-### C/C++ (`chronos_learn.h` + `chronos_infer.h` 0.6.16)
+### C/C++ (`chronos_learn.h` + `chronos_infer.h` 0.6.17)
 
 ```bash
-curl -fsSL -O https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.16/chronos-sdk-cli-v0.6.16-macos-arm64.tar.gz
-tar -xzf chronos-sdk-cli-v0.6.16-macos-arm64.tar.gz
-SDK_ROOT="$PWD/chronos-sdk-cli-v0.6.16-macos-arm64"
+curl -fsSL -O https://github.com/AtomGradient/chronos-kit/releases/download/v0.6.17/chronos-sdk-cli-v0.6.17-macos-arm64.tar.gz
+tar -xzf chronos-sdk-cli-v0.6.17-macos-arm64.tar.gz
+SDK_ROOT="$PWD/chronos-sdk-cli-v0.6.17-macos-arm64"
 
 mkdir -p ./build
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
@@ -135,13 +135,13 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
 
 ## Repository Layout
 
-- `Package.swift` — SwiftPM manifest depending on `AtomGradient/chronos-kit` (`0.6.16`).
+- `Package.swift` — SwiftPM manifest depending on `AtomGradient/chronos-kit` (`0.6.17`).
 - `Sources/ChronosJarvisCore/` — core engine, wake/reply parser, and `127.0.0.1` HTTP server.
 - `Sources/ChronosJarvisDaemon/` — CLI, REPL, `--demo-memory`, and local HTTP daemon executable.
 - `Sources/ChronosJarvisMenuBar/` — macOS menu bar UI and `⌃⌥Space` hotkey client.
 - `Native/jarvis_bargein_daemon.cpp` — macOS CoreAudio `VoiceProcessingIO` barge-in client with keystroke suppression.
 - `Native/jarvis_public_cabi_smoke.cpp` — minimal C++ example linking `libchronos_learn` and `libchronos_infer`.
 - `Web/jarvis_hud.html` — local browser UI served by the daemon.
-- `python/` — Python equivalent using `chronos-learn==0.6.16` and `chronos-infer==0.6.16`.
+- `python/` — Python equivalent using `chronos-learn==0.6.17` and `chronos-infer==0.6.17`.
 - `scripts/` — `fetch_models.py` (SHA-256 verified model downloader) and `build_macos_app.sh` (`Jarvis.app` bundler).
 - `Tests/ChronosJarvisCoreTests/` — SwiftPM unit tests.

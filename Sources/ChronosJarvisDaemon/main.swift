@@ -37,7 +37,7 @@ private struct CLIOptions {
 
 private func printUsage() {
     let msg = """
-    Chronos Jarvis Daemon (100% Public ChronosKit v0.6.16 SDK · macOS Apple Silicon)
+    Chronos Jarvis Daemon (100% Public ChronosKit v0.6.17 SDK · macOS Apple Silicon)
 
     Usage:
       chronos-jarvis-daemon --daemon [options]
@@ -243,7 +243,7 @@ private func resolveDefaultHudPath(_ explicit: String?) -> String? {
 /// Act 4: Process-level session close & cold restart (optionally switching from `Qwen3.5` to `Gemma-4`) + `ZERO_GATE` anti-bleed check
 private func runDemoMemory(_ opts: CLIOptions) throws {
     print("========================================================================")
-    print(" Chronos Jarvis v0.6.16 — Sovereign Memory, VSP1 Revision & Restart Demo")
+    print(" Chronos Jarvis v0.6.17 — Sovereign Memory, VSP1 Revision & Restart Demo")
     print("========================================================================")
     print(" [Config] Primary Model : \(opts.model)")
     if let second = opts.secondModel {

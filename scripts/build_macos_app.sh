@@ -3,7 +3,7 @@
 # Copyright (c) 2026 AtomGradient. All rights reserved.
 #
 # Builds the local macOS MenuBar app bundle (./build/Jarvis.app) using ONLY
-# the public SwiftPM ChronosKit v0.6.16 package and Apple system frameworks.
+# the public SwiftPM ChronosKit v0.6.17 package and Apple system frameworks.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,7 +12,7 @@ APP_NAME="${JARVIS_APP_NAME:-Jarvis}"
 BUNDLE_ID="${JARVIS_BUNDLE_ID:-com.atomgradient.chronos.jarvis}"
 APP_BUNDLE="${BUILD_OUT}/${APP_NAME}.app"
 
-echo "[1/4] Building SwiftPM targets (chronos-jarvis-daemon + chronos-jarvis-menubar) against ChronosKit v0.6.16 ..."
+echo "[1/4] Building SwiftPM targets (chronos-jarvis-daemon + chronos-jarvis-menubar) against ChronosKit v0.6.17 ..."
 (
   cd "$ROOT_DIR"
   swift build -c release

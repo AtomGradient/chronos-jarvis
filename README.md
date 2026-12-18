@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A local macOS assistant built on [Chronos SDK 0.6.16](https://github.com/AtomGradient/chronos-kit). It runs a language model locally on Apple Silicon Metal with encrypted persistent memory across restarts, a native macOS menu bar app (`⌃⌥Space` push-to-talk), CoreAudio echo-cancelled voice barge-in, and optional speech and vision models.
+A local macOS assistant built on [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit). It runs a language model locally on Apple Silicon Metal with encrypted persistent memory across restarts, a native macOS menu bar app (`⌃⌥Space` push-to-talk), CoreAudio echo-cancelled voice barge-in, and optional speech and vision models.
 
 ## Requirements
 

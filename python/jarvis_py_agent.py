@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 AtomGradient. All rights reserved.
-"""Chronos Jarvis Python Agent — 100% Public PyPI `chronos-learn==0.6.16` + `chronos-infer==0.6.16`."""
+"""Chronos Jarvis Python Agent — 100% Public PyPI `chronos-learn==0.6.17` + `chronos-infer==0.6.17`."""
 from __future__ import annotations
 
 import argparse
@@ -617,11 +617,11 @@ class JarvisPyEngine:
 
 
 def run_demo_memory(args: argparse.Namespace) -> int:
-    assert chronos_learn.__version__ == "0.6.16", f"Expected chronos-learn 0.6.16, got {chronos_learn.__version__}"
-    assert chronos_infer.__version__ == "0.6.16", f"Expected chronos-infer 0.6.16, got {chronos_infer.__version__}"
+    assert chronos_learn.__version__ == "0.6.17", f"Expected chronos-learn 0.6.17, got {chronos_learn.__version__}"
+    assert chronos_infer.__version__ == "0.6.17", f"Expected chronos-infer 0.6.17, got {chronos_infer.__version__}"
 
     print("========================================================================")
-    print(" Chronos Jarvis Python v0.6.16 — Sovereign Memory, VSP1 & Restart Demo")
+    print(" Chronos Jarvis Python v0.6.17 — Sovereign Memory, VSP1 & Restart Demo")
     print("========================================================================")
     print(f" [SDK] chronos-learn=={chronos_learn.__version__}  chronos-infer=={chronos_infer.__version__}")
     print(f" [Model #1] {args.model}")
@@ -745,7 +745,7 @@ def run_http_daemon(args: argparse.Namespace) -> int:
                 with engine.state_lock:
                     st = engine.status
                     gen = engine.synced_gen
-                self._send_json(200, {"ok": True, "sdk": "PyPI", "version": "0.6.16", "status": st, "synced_gen": gen})
+                self._send_json(200, {"ok": True, "sdk": "PyPI", "version": "0.6.17", "lifecycle": "READY", "status": st, "synced_gen": gen})
             elif clean_path == "/api/status":
                 self._send_json(200, engine.status_dict())
             elif clean_path == "/api/levels":
@@ -756,7 +756,7 @@ def run_http_daemon(args: argparse.Namespace) -> int:
                 if hud_path.is_file():
                     raw = hud_path.read_bytes()
                 else:
-                    raw = b"<html><body><h2>Chronos Jarvis PyPI v0.6.16 Running</h2></body></html>"
+                    raw = b"<html><body><h2>Chronos Jarvis PyPI v0.6.17 Running</h2></body></html>"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -963,7 +963,7 @@ def run_http_daemon(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Chronos Jarvis Python Agent (PyPI v0.6.16)")
+    parser = argparse.ArgumentParser(description="Chronos Jarvis Python Agent (PyPI v0.6.17)")
     parser.add_argument("--daemon", action="store_true", help="Run local HTTP daemon on 127.0.0.1")
     parser.add_argument("--demo-memory", action="store_true", help="Run end-to-end Metal memory + VSP1 revision + restart verification")
     parser.add_argument("--remember-image", default=None, help="Ingest a visual observation via --vlm-model into LOCAL_FOV memory")

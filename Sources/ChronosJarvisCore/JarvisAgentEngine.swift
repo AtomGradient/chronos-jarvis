@@ -1051,6 +1051,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         let hasTtsPipeline = (self.tts != nil && onAudioChunkInt16 != nil)
 
         if let ttsSession = self.tts, let audioCb = onAudioChunkInt16 {
+            let ttsCaps = try? ttsSession.capabilities()
+            let maxBatchUtf8Bytes = max(96, (ttsCaps?.maxTextBytes ?? 240) - 8)
+            let maxTtsTokens: Int32 = max(128, min(1024, ttsCaps?.maxNewTokens ?? 384))
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
                 defer {
                     queueCond.lock()
@@ -1064,8 +1067,8 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                     queueCond.lock()
                     if stageIndex > 0 {
                         // Stage 0 already buffered ~1.4s+ of audio cushion while 9B LLM finished decoding in parallel;
-                        // wait briefly for `llmProducerDone` so Stage 1 coalesces the entire remaining answer into ONE
-                        // unbroken cosine-crossfaded TTS stream with zero LLM unified-memory contention!
+                        // wait briefly for `llmProducerDone` so Stage 1+ runs with ZERO 9B LLM unified-memory contention
+                        // and coalesces up to `capabilities().maxTextBytes` per TTS call!
                         while !llmProducerDone && !aborted && self.currentEpoch() == turnEpoch {
                             queueCond.wait(until: Date().addingTimeInterval(0.05))
                         }
@@ -1091,16 +1094,30 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                         queueCond.unlock()
                         return
                     }
-                    // Stage 0: synthesize first complete sentence immediately for fast TTFA.
-                    // Stage 1+: coalesce up to 420 chars into a single streaming TTS call so there is zero repeated prefill gap.
-                    let maxBatchChars = (stageIndex == 0) ? 72 : 420
+                    let stageByteBudget = (stageIndex == 0) ? min(180, maxBatchUtf8Bytes) : maxBatchUtf8Bytes
                     var batch = pendingClauses.removeFirst()
-                    while let nxt = pendingClauses.first, (batch.count + nxt.count) <= maxBatchChars {
-                        let needPause = !(batch.hasSuffix("。") || batch.hasSuffix("！") || batch.hasSuffix("？")
-                            || batch.hasSuffix("；") || batch.hasSuffix("，") || batch.hasSuffix(".")
-                            || batch.hasSuffix("!") || batch.hasSuffix("?") || batch.hasSuffix(";") || batch.hasSuffix(","))
-                        batch += (needPause ? "。" : "") + nxt
-                        pendingClauses.removeFirst()
+                    if batch.utf8.count > maxBatchUtf8Bytes {
+                        let safeChars = max(24, (maxBatchUtf8Bytes / 3) - 4)
+                        let subClauses = JarvisWakeParser.splitIntoSpokenClauses(batch, maxClauseChars: safeChars)
+                        if let firstSub = subClauses.first {
+                            batch = firstSub
+                            if subClauses.count > 1 {
+                                pendingClauses.insert(contentsOf: subClauses.dropFirst(), at: 0)
+                            }
+                        }
+                    } else {
+                        while let nxt = pendingClauses.first {
+                            let needPause = !(batch.hasSuffix("。") || batch.hasSuffix("！") || batch.hasSuffix("？")
+                                || batch.hasSuffix("；") || batch.hasSuffix("，") || batch.hasSuffix(".")
+                                || batch.hasSuffix("!") || batch.hasSuffix("?") || batch.hasSuffix(";") || batch.hasSuffix(","))
+                            let candidate = batch + (needPause ? "。" : "") + nxt
+                            if candidate.utf8.count <= stageByteBudget {
+                                batch = candidate
+                                pendingClauses.removeFirst()
+                            } else {
+                                break
+                            }
+                        }
                     }
                     if stageIndex == 0 && emittedPcmBytes < kInitialCushionBytes {
                         ttsBusyInitialCushion = true
@@ -1131,6 +1148,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                             ttsSession: ttsSession,
                             clause: batch,
                             voiceId: resolvedVoice,
+                            maxNewTokens: maxTtsTokens,
                             turnEpoch: turnEpoch,
                             firstAudioAt: &firstAudioAt,
                             onChunkInt16: { pcmChunk in
@@ -1327,6 +1345,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         ttsSession: ChronosTTSSession,
         clause: String,
         voiceId: String,
+        maxNewTokens: Int32 = 384,
         turnEpoch: UInt64,
         firstAudioAt: inout CFAbsoluteTime?,
         onChunkInt16: @escaping (Data) -> Bool
@@ -1337,7 +1356,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         let out = try ttsSession.synthesize(
             text: clause,
             voiceId: voiceId,
-            maxNewTokens: 1024,
+            maxNewTokens: maxNewTokens,
             guardedDefaults: true,
             doSample: true,
             temperature: 0.6,

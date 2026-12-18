@@ -1043,26 +1043,41 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         let queueCond = NSCondition()
         var pendingClauses: [String] = []
         var llmProducerDone = false
+        var ttsBusyInitialCushion = false
+        var emittedPcmBytes: Int = 0
+        let kInitialCushionBytes = 24000 * 2 * 2 // 2.0s of 24kHz Int16 mono PCM cushion before overlapping 9B LLM + TTS on GPU
         let ttsDoneSem = DispatchSemaphore(value: 0)
         let hasTtsPipeline = (self.tts != nil && onAudioChunkInt16 != nil)
 
         if let ttsSession = self.tts, let audioCb = onAudioChunkInt16 {
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-                defer { ttsDoneSem.signal() }
+                defer {
+                    queueCond.lock()
+                    ttsBusyInitialCushion = false
+                    queueCond.broadcast()
+                    queueCond.unlock()
+                    ttsDoneSem.signal()
+                }
                 guard let self = self else { return }
                 while true {
                     queueCond.lock()
                     while pendingClauses.isEmpty && !llmProducerDone && !aborted && self.currentEpoch() == turnEpoch {
+                        ttsBusyInitialCushion = false
+                        queueCond.broadcast()
                         queueCond.wait(until: Date().addingTimeInterval(0.05))
                     }
                     if aborted || self.currentEpoch() != turnEpoch {
                         aborted = true
+                        ttsBusyInitialCushion = false
                         pendingClauses.removeAll()
+                        queueCond.broadcast()
                         queueCond.unlock()
                         self.brain.infer.cancel()
                         return
                     }
                     if pendingClauses.isEmpty && llmProducerDone {
+                        ttsBusyInitialCushion = false
+                        queueCond.broadcast()
                         queueCond.unlock()
                         return
                     }
@@ -1072,6 +1087,9 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                         batch += nxt
                         pendingClauses.removeFirst()
                     }
+                    if emittedPcmBytes < kInitialCushionBytes {
+                        ttsBusyInitialCushion = true
+                    }
                     queueCond.unlock()
 
                     if !speechStarted {
@@ -1079,6 +1097,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                         if let startCb = onSpeechStart, !startCb() {
                             queueCond.lock()
                             aborted = true
+                            ttsBusyInitialCushion = false
                             pendingClauses.removeAll()
                             queueCond.broadcast()
                             queueCond.unlock()
@@ -1096,8 +1115,23 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                             voiceId: resolvedVoice,
                             turnEpoch: turnEpoch,
                             firstAudioAt: &firstAudioAt,
-                            onChunkInt16: audioCb
+                            onChunkInt16: { pcmChunk in
+                                queueCond.lock()
+                                emittedPcmBytes += pcmChunk.count
+                                if emittedPcmBytes >= kInitialCushionBytes && ttsBusyInitialCushion {
+                                    ttsBusyInitialCushion = false
+                                    queueCond.broadcast()
+                                }
+                                queueCond.unlock()
+                                return audioCb(pcmChunk)
+                            }
                         )
+                        queueCond.lock()
+                        if ttsBusyInitialCushion {
+                            ttsBusyInitialCushion = false
+                            queueCond.broadcast()
+                        }
+                        queueCond.unlock()
                         if !ok {
                             queueCond.lock()
                             aborted = true
@@ -1108,6 +1142,10 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                             return
                         }
                     } catch {
+                        queueCond.lock()
+                        ttsBusyInitialCushion = false
+                        queueCond.broadcast()
+                        queueCond.unlock()
                         fputs("[ChronosJarvisDaemon] clause TTS error: \(error.localizedDescription)\n", stderr)
                     }
                 }
@@ -1117,14 +1155,24 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         func enqueueClausesForTTS(_ clauses: [String]) -> Bool {
             guard hasTtsPipeline, !clauses.isEmpty else { return !aborted }
             queueCond.lock()
-            defer { queueCond.unlock() }
             if aborted || self.currentEpoch() != turnEpoch {
                 aborted = true
+                queueCond.unlock()
                 return false
             }
             pendingClauses.append(contentsOf: clauses)
-            queueCond.signal()
-            return true
+            if emittedPcmBytes < kInitialCushionBytes {
+                ttsBusyInitialCushion = true
+            }
+            queueCond.broadcast()
+            // Yield GPU exclusively to ChronosTTSSession until the initial 2.0s PCM cushion is buffered (or Clause #0 finishes),
+            // preventing 9B LLM + 0.6B TTS GPU contention from starving Chunk #1 right after speaker playback begins!
+            while ttsBusyInitialCushion && !aborted && self.currentEpoch() == turnEpoch {
+                queueCond.wait(until: Date().addingTimeInterval(0.05))
+            }
+            let keepGoing = !aborted && (self.currentEpoch() == turnEpoch)
+            queueCond.unlock()
+            return keepGoing
         }
 
         let ans: ChronosBrainAnswer

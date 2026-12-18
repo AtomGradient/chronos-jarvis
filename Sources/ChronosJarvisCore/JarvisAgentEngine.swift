@@ -43,7 +43,7 @@ public struct JarvisEngineConfig: Sendable {
         disclosureMode: String = "PUBLIC_TEXT_PRIVATE_BADGE",
         requireWakeWord: Bool = false,
         maxSeqTokens: Int32 = 2048,
-        maxNewTokens: Int32 = 160,
+        maxNewTokens: Int32 = 384,
         preferMetal: Bool = true,
         tauAmbig: Float = 0.42
     ) {

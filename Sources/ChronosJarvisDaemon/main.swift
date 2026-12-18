@@ -26,7 +26,7 @@ private struct CLIOptions {
     var speaker: String = "serena"
     var disclosureMode: String = "PUBLIC_TEXT_PRIVATE_BADGE"
     var requireWakeWord: Bool = false
-    var maxNewTokens: Int32 = 160
+    var maxNewTokens: Int32 = 384
     var topic: String = "general"
     var source: String = "owner"
     var sourceKind: ChronosLearnSource = .ownerExplicit
@@ -63,7 +63,7 @@ private func printUsage() {
       --require-wake-word         Enable wake-word gate on voice turns
       --speaker <voice>           TTS voice (serena | vivian | eric | ryan)
       --disclosure-mode <mode>    METRICS_ONLY | PUBLIC_TEXT_PRIVATE_BADGE | LAB_SHOWCASE
-      --max-tokens <int>          Max generated tokens per turn (default: 160)
+      --max-tokens <int>          Max generated tokens per turn (default: 384)
       --help                      Show this help message
     """
     print(msg)

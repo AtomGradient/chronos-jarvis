@@ -540,6 +540,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private let agentName: String
     private let agentHome: String
+    private let stateDirPath: String
     private let modelPath: String
     private let vlmModelPath: String
     private let ttsModelPath: String
@@ -603,11 +604,13 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         port: Int, agentName: String, modelPath: String, disclosureMode: String,
         agentHome: String, hubURL: String, mirrorURL: String,
         ttsModelPath: String, asrModelPath: String, speaker: String,
-        toolCallFormat: String, cacheDirPath: String = "", vlmModelPath: String = ""
+        toolCallFormat: String, cacheDirPath: String = "", vlmModelPath: String = "",
+        stateDirPath: String = ""
     ) -> [String] {
+        let resolvedStateDir = stateDirPath.isEmpty ? "\(agentHome)/state_sync" : stateDirPath
         var args = ["--daemon", "--port", "\(port)", "--agent-name", agentName, "--model", modelPath,
                     "--disclosure-mode", disclosureMode,
-                    "--state-dir", "\(agentHome)/state_sync", "--hud-html", "\(agentHome)/jarvis_hud.html"]
+                    "--state-dir", resolvedStateDir, "--hud-html", "\(agentHome)/jarvis_hud.html"]
         if !cacheDirPath.isEmpty { args += ["--cache-dir", cacheDirPath] }
         if !vlmModelPath.isEmpty { args += ["--vlm-model", vlmModelPath] }
         if !ttsModelPath.isEmpty { args += ["--tts-model", ttsModelPath] }
@@ -630,6 +633,8 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             : rawCwd
         self.agentHome = env["JARVIS_AGENT_HOME"]
             ?? (info["V9AgentHome"] as? String)?.replacingOccurrences(of: "~", with: home) ?? defHome
+        let rawStateDir = env["JARVIS_STATE_DIR"] ?? env["V9_STATE_DIR"] ?? (info["V9StateDir"] as? String) ?? ""
+        self.stateDirPath = rawStateDir.isEmpty ? "" : rawStateDir.replacingOccurrences(of: "~", with: home)
         let rawModel = env["JARVIS_MODEL"]
             ?? env["V9_MODEL_PATH"]
             ?? (info["V9ModelPath"] as? String)
@@ -973,7 +978,8 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 port: port, agentName: agentName, modelPath: modelPath, disclosureMode: discMode,
                 agentHome: agentHome, hubURL: hubURL, mirrorURL: mirrorURL,
                 ttsModelPath: ttsModelPath, asrModelPath: asrModelPath, speaker: speaker,
-                toolCallFormat: toolCallFormat, cacheDirPath: cacheDirPath, vlmModelPath: vlmModelPath
+                toolCallFormat: toolCallFormat, cacheDirPath: cacheDirPath, vlmModelPath: vlmModelPath,
+                stateDirPath: stateDirPath
             )
         } else {
             guard FileManager.default.isExecutableFile(atPath: pythonBin) else { return }
@@ -990,10 +996,11 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 "\(bundleRepoRoot)/Web/jarvis_hud.html",
             ]
             p.executableURL = URL(fileURLWithPath: pythonBin)
+            let resolvedStateDir = stateDirPath.isEmpty ? "\(agentHome)/state_sync" : stateDirPath
             var pyArgs = ["python3", "-u", pyScript,
                           "--daemon", "--model", modelPath,
                           "--disclosure-mode", discMode, "--port", "\(port)",
-                          "--state-dir", "\(agentHome)/state_sync", "--speaker", speaker]
+                          "--state-dir", resolvedStateDir, "--speaker", speaker]
             if let resolvedHud = hudCands.first(where: { FileManager.default.fileExists(atPath: $0) }) {
                 pyArgs += ["--hud-html", resolvedHud]
             }
@@ -1251,11 +1258,13 @@ if CommandLine.arguments.contains("--self-test-launch-args") {
         port: 8098, agentName: "望舒", modelPath: "/models/llm", disclosureMode: "PUBLIC_TEXT_PRIVATE_BADGE",
         agentHome: "/var/tmp/v9_agent", hubURL: "", mirrorURL: "",
         ttsModelPath: "/models/tts-q4", asrModelPath: "/models/asr-8bit", speaker: "serena",
-        toolCallFormat: JarvisAppDelegate.parseStrictToolCallFormat(envVal: nil, infoVal: "xml")
+        toolCallFormat: JarvisAppDelegate.parseStrictToolCallFormat(envVal: nil, infoVal: "xml"),
+        stateDirPath: "/var/tmp/v9_agent/state_v0617"
     )
     guard let ti = fullArgs.firstIndex(of: "--tts-model"), fullArgs[ti + 1] == "/models/tts-q4",
           let ai = fullArgs.firstIndex(of: "--asr-model"), fullArgs[ai + 1] == "/models/asr-8bit",
           let si = fullArgs.firstIndex(of: "--speaker"), fullArgs[si + 1] == "serena",
+          let sdi = fullArgs.firstIndex(of: "--state-dir"), fullArgs[sdi + 1] == "/var/tmp/v9_agent/state_v0617",
           !fullArgs.contains("--enable-dialogue-focus"),
           let fi = fullArgs.firstIndex(of: "--tool-call-format"), fullArgs[fi + 1] == "xml" else { exit(1) }
 

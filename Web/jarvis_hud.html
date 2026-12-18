@@ -683,7 +683,7 @@ async function runDuplexTurn(chunks, myEpoch) {
 
   const rChat = await fetch("/v1/chat/completions", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ messages: dxHistory, max_tokens: 130 })
+    body: JSON.stringify({ messages: dxHistory, max_tokens: 384 })
   });
   const jChat = await rChat.json();
   if (jChat.wake_gated) {

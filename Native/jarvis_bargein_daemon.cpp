@@ -191,6 +191,46 @@ bool should_rebind_on_input_stall(bool explicit_rebind_req, int empty_spins, int
     return explicit_rebind_req || (empty_spins >= stall_spin_threshold);
 }
 
+constexpr int kIdleTriggerFrames = 3;            // 150ms sustained voice start
+constexpr int kHeadsetBargeTriggerFrames = 4;    // 200ms on isolated USB/Bluetooth headset
+constexpr int kOpenAirBargeTriggerFrames = 6;    // 300ms on open-air built-in speakers
+constexpr double kOpenAirBargeMinRms = 2900.0;   // Above M1 Max 6-speaker open-air AEC residual (1261..2653 RMS)
+constexpr double kSpkEnvelopeDecay50ms = 0.88;   // 50ms exponential decay protecting 120-350ms room reverb tail
+
+double advance_speaker_envelope_i16(double prev_env_i16, double live_spk_rms_i16) {
+    const double clean_prev = (!std::isfinite(prev_env_i16) || prev_env_i16 <= 0.0) ? 0.0 : prev_env_i16;
+    const double clean_live = (!std::isfinite(live_spk_rms_i16) || live_spk_rms_i16 <= 0.0) ? 0.0 : live_spk_rms_i16;
+    return std::max(clean_live, clean_prev * kSpkEnvelopeDecay50ms);
+}
+
+void compute_effective_vad_gate(
+    bool speaking_now,
+    bool is_isolated_headset,
+    double bg_rms,
+    double idle_rms_threshold,
+    double bargein_rms_threshold,
+    double spk_env_rms_i16,
+    double* trig_th_out,
+    int* need_frames_out
+) {
+    if (!speaking_now) {
+        if (trig_th_out) *trig_th_out = std::max(bg_rms * 3.0, idle_rms_threshold);
+        if (need_frames_out) *need_frames_out = kIdleTriggerFrames;
+        return;
+    }
+    if (is_isolated_headset) {
+        if (trig_th_out) {
+            *trig_th_out = std::max({bg_rms * 5.2, bargein_rms_threshold, spk_env_rms_i16 * 0.20});
+        }
+        if (need_frames_out) *need_frames_out = kHeadsetBargeTriggerFrames;
+        return;
+    }
+    if (trig_th_out) {
+        *trig_th_out = std::max({bg_rms * 6.0, std::max(bargein_rms_threshold, kOpenAirBargeMinRms), spk_env_rms_i16 * 0.45});
+    }
+    if (need_frames_out) *need_frames_out = kOpenAirBargeTriggerFrames;
+}
+
 double seconds_since_last_keypress() {
     const double kd = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
     const double ku = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyUp);
@@ -534,6 +574,7 @@ struct JarvisAudioRuntime {
     std::atomic<bool> wake_gated{false};
     std::atomic<bool> rebind_audio_req{false};
     std::atomic<bool> meter_inflight{false};
+    std::atomic<bool> is_isolated_headset{false};
     std::atomic<uint32_t> active_in_dev{0};
     std::atomic<uint32_t> active_out_dev{0};
     std::atomic<uint64_t> input_cb_count{0};
@@ -1155,6 +1196,42 @@ int run_self_tests() {
     chk(kSpkPrerollSamples24k == 3840 && DaemonConfig{}.max_llm_tokens == 512,
         "160ms (3840 samples @ 24kHz) speaker preroll and 512-token voice cap configured");
 
+    // Open-air speaker self-echo envelope & barge-in floor regression tests:
+    {
+        double env = 0.0;
+        env = advance_speaker_envelope_i16(env, 8000.0);
+        chk(std::fabs(env - 8000.0) < 1e-6, "speaker envelope tracks loud 8000 RMS syllable peak");
+        // Simulate vpio_render_cb setting live_spk_rms_norm=0.0 immediately after chunk drain while room reverb lingers
+        env = advance_speaker_envelope_i16(env, 0.0);
+        chk(std::fabs(env - 7040.0) < 1e-6, "speaker envelope decays by 0.88x per 50ms frame (7040 RMS at +50ms)");
+        env = advance_speaker_envelope_i16(env, 0.0);
+        chk(std::fabs(env - 6195.2) < 1e-6, "speaker envelope protects +100ms acoustic reverb tail (6195.2 RMS)");
+
+        double open_th = 0.0;
+        int open_frames = 0;
+        compute_effective_vad_gate(true, false, 35.0, 240.0, 1220.0, env, &open_th, &open_frames);
+        chk(open_frames == 6 && open_th >= 2900.0 && open_th > 2653.5,
+            "open-air speaker barge-in requires 6 frames (300ms) and rejects 2653.5 RMS M1 Max speaker echo");
+
+        double open_quiet_th = 0.0;
+        int open_quiet_frames = 0;
+        compute_effective_vad_gate(true, false, 35.0, 240.0, 1220.0, 0.0, &open_quiet_th, &open_quiet_frames);
+        chk(open_quiet_frames == 6 && std::fabs(open_quiet_th - 2900.0) < 1e-6,
+            "open-air speaker barge-in floor stays >= 2900.0 RMS even after envelope decays");
+
+        double hs_th = 0.0;
+        int hs_frames = 0;
+        compute_effective_vad_gate(true, true, 35.0, 240.0, 1220.0, 0.0, &hs_th, &hs_frames);
+        chk(hs_frames == 4 && std::fabs(hs_th - 1220.0) < 1e-6,
+            "isolated USB/Bluetooth headset keeps responsive 1220.0 RMS / 4-frame (200ms) barge-in");
+
+        double idle_th = 0.0;
+        int idle_frames = 0;
+        compute_effective_vad_gate(false, false, 35.0, 240.0, 1220.0, 5000.0, &idle_th, &idle_frames);
+        chk(idle_frames == 3 && std::fabs(idle_th - 240.0) < 1e-6,
+            "idle gate uses 3 frames (150ms) and 240.0 RMS threshold");
+    }
+
     // P0-5 + P1-8 + P0-4 regression tests:
     // 1) \uXXXX BMP + UTF-16 surrogate pair unescape and strict malformed rejection
     {
@@ -1429,6 +1506,7 @@ int main(int argc, char** argv) {
         const bool is_isolated_headset = (out_transport == kAudioDeviceTransportTypeUSB ||
                                           out_transport == kAudioDeviceTransportTypeBluetooth ||
                                           out_transport == kAudioDeviceTransportTypeBluetoothLE);
+        rt.is_isolated_headset.store(is_isolated_headset, std::memory_order_release);
         UInt32 bypass_vp = is_isolated_headset ? 1U : 0U;
         AudioUnitSetProperty(new_unit, kAUVoiceIOProperty_BypassVoiceProcessing, kAudioUnitScope_Global, 0, &bypass_vp, sizeof(bypass_vp));
         UInt32 agc_on = is_isolated_headset ? 0U : 1U;
@@ -1500,8 +1578,6 @@ int main(int argc, char** argv) {
     constexpr size_t kFrame24k = 1200;  // 50ms @ 24kHz
     constexpr size_t kFrame16k = 800;   // 50ms @ 16kHz
     constexpr size_t kPreRollFrames = 9;     // 450ms pre-roll (100% first-syllable preservation!)
-    constexpr int kIdleTriggerFrames = 3;    // 150ms sustained voice start
-    constexpr int kBargeTriggerFrames = 4;   // 200ms sustained voice catches short Mandarin barge-ins ("停"/"等等") while rejecting 50-100ms vowel spikes
     constexpr int kSilenceEndFrames = 9;     // 450ms trailing silence -> snappy sub-second turn end!
     constexpr int kMaxUtteranceFrames = 360; // 18s max single utterance
     constexpr int kStallRebindSpins = 200;   // 1.0s of 5ms empty spins -> self-heal rebind even if vpio_unit != nullptr
@@ -1636,6 +1712,8 @@ int main(int argc, char** argv) {
     bool recording = false;
     bool prev_meter_recording = false;
     bool rec_from_bargein = false;
+    bool prev_speaking_now = false;
+    double spk_env_rms_i16 = 0.0;
     int above_cnt = 0, silent_cnt = 0, speech_frames = 0, rec_frames = 0;
     uint64_t turn_seq = 0, rec_epoch = 0;
     int telemetry_tick = 0;
@@ -1695,6 +1773,9 @@ int main(int argc, char** argv) {
         analyze_frame(frame16, &rms, &pk, &zc);
         rt.live_mic_rms_norm.store(rms / 8192.0, std::memory_order_relaxed);
 
+        const double spk_rms_i16 = rt.live_spk_rms_norm.load(std::memory_order_relaxed) * 32768.0;
+        spk_env_rms_i16 = advance_speaker_envelope_i16(spk_env_rms_i16, spk_rms_i16);
+
         const bool muted_now = rt.mic_muted.load(std::memory_order_acquire);
         if (muted_now) {
             recording = false;
@@ -1704,6 +1785,13 @@ int main(int argc, char** argv) {
         } else {
             const bool speaking_now = rt.ai_speaking.load(std::memory_order_acquire) ||
                                       (now_us() - rt.last_spk_nonzero_us.load(std::memory_order_acquire) < 420000);
+            if (prev_speaking_now && !speaking_now) {
+                // Flush pre-roll & partial trigger accumulator right after TTS tail finishes so residual speaker audio never self-transcribes
+                pre_roll.clear();
+                above_cnt = 0;
+                spk_env_rms_i16 = 0.0;
+            }
+            prev_speaking_now = speaking_now;
             const double key_idle_s = seconds_since_last_keypress();
 
             if (!recording) {
@@ -1714,11 +1802,19 @@ int main(int argc, char** argv) {
                     bg_rms = 0.98 * bg_rms + 0.02 * std::max(12.0, rms);
                 }
 
-                const double spk_rms_i16 = rt.live_spk_rms_norm.load(std::memory_order_relaxed) * 32768.0;
-                const double trig_th = speaking_now
-                    ? std::max({bg_rms * 5.2, cfg.bargein_rms_threshold, spk_rms_i16 * 0.20})
-                    : std::max(bg_rms * 3.0, cfg.idle_rms_threshold);
-                const int need_frames = speaking_now ? kBargeTriggerFrames : kIdleTriggerFrames;
+                const bool isolated_headset = rt.is_isolated_headset.load(std::memory_order_acquire);
+                double trig_th = 0.0;
+                int need_frames = kIdleTriggerFrames;
+                compute_effective_vad_gate(
+                    speaking_now,
+                    isolated_headset,
+                    bg_rms,
+                    cfg.idle_rms_threshold,
+                    cfg.bargein_rms_threshold,
+                    spk_env_rms_i16,
+                    &trig_th,
+                    &need_frames
+                );
 
                 if (is_plausible_voice_frame(rms, pk, zc, key_idle_s, trig_th, speaking_now)) {
                     ++above_cnt;
@@ -1728,6 +1824,7 @@ int main(int argc, char** argv) {
                         rec_from_bargein = speaking_now;
                         if (speaking_now) {
                             trigger_instant_bargein(&rt, rms, pk);
+                            spk_env_rms_i16 = 0.0;
                         }
                         rec_epoch = rt.epoch.load(std::memory_order_acquire);
                         captured.clear();

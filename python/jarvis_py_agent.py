@@ -261,7 +261,7 @@ class JarvisPyEngine:
         agent_name: str = "贾维斯",
         speaker: str = "serena",
         disclosure_mode: str = "PUBLIC_TEXT_PRIVATE_BADGE",
-        max_tokens: int = 160,
+        max_tokens: int = 384,
     ) -> None:
         self.compute_lock = threading.RLock()
         self.state_lock = threading.Lock()
@@ -716,6 +716,7 @@ def run_http_daemon(args: argparse.Namespace) -> int:
         tts_model=args.tts_model,
         speaker=args.speaker,
         disclosure_mode=args.disclosure_mode,
+        max_tokens=args.max_tokens,
     )
     default_hud = Path(__file__).resolve().parent.parent / "Web" / "jarvis_hud.html"
     hud_path = Path(args.hud_html) if (args.hud_html and Path(args.hud_html).is_file()) else default_hud
@@ -979,6 +980,7 @@ def main() -> int:
     parser.add_argument("--hud-html", default=None)
     parser.add_argument("--speaker", default="serena")
     parser.add_argument("--disclosure-mode", default="PUBLIC_TEXT_PRIVATE_BADGE")
+    parser.add_argument("--max-tokens", type=int, default=384)
     parser.add_argument("--port", type=int, default=8098)
     args = parser.parse_args()
 

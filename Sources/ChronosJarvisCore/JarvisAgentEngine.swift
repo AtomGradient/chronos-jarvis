@@ -1045,6 +1045,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         var llmProducerDone = false
         var ttsBusyInitialCushion = false
         var emittedPcmBytes: Int = 0
+        var stageIndex: Int = 0
         let kInitialCushionBytes = 24000 * 2 * 2 // 2.0s of 24kHz Int16 mono PCM cushion before overlapping 9B LLM + TTS on GPU
         let ttsDoneSem = DispatchSemaphore(value: 0)
         let hasTtsPipeline = (self.tts != nil && onAudioChunkInt16 != nil)
@@ -1061,10 +1062,19 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                 guard let self = self else { return }
                 while true {
                     queueCond.lock()
-                    while pendingClauses.isEmpty && !llmProducerDone && !aborted && self.currentEpoch() == turnEpoch {
-                        ttsBusyInitialCushion = false
-                        queueCond.broadcast()
-                        queueCond.wait(until: Date().addingTimeInterval(0.05))
+                    if stageIndex > 0 {
+                        // Stage 0 already buffered ~1.4s+ of audio cushion while 9B LLM finished decoding in parallel;
+                        // wait briefly for `llmProducerDone` so Stage 1 coalesces the entire remaining answer into ONE
+                        // unbroken cosine-crossfaded TTS stream with zero LLM unified-memory contention!
+                        while !llmProducerDone && !aborted && self.currentEpoch() == turnEpoch {
+                            queueCond.wait(until: Date().addingTimeInterval(0.05))
+                        }
+                    } else {
+                        while pendingClauses.isEmpty && !llmProducerDone && !aborted && self.currentEpoch() == turnEpoch {
+                            ttsBusyInitialCushion = false
+                            queueCond.broadcast()
+                            queueCond.wait(until: Date().addingTimeInterval(0.05))
+                        }
                     }
                     if aborted || self.currentEpoch() != turnEpoch {
                         aborted = true
@@ -1081,15 +1091,23 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                         queueCond.unlock()
                         return
                     }
-                    // Coalesce up to ~80 chars if multiple sentences are already queued so intra-call cosine cross-fade spans smoothly.
+                    // Stage 0: synthesize first complete sentence immediately for fast TTFA.
+                    // Stage 1+: coalesce up to 420 chars into a single streaming TTS call so there is zero repeated prefill gap.
+                    let maxBatchChars = (stageIndex == 0) ? 72 : 420
                     var batch = pendingClauses.removeFirst()
-                    while let nxt = pendingClauses.first, (batch.count + nxt.count) <= 80 {
-                        batch += nxt
+                    while let nxt = pendingClauses.first, (batch.count + nxt.count) <= maxBatchChars {
+                        let needPause = !(batch.hasSuffix("。") || batch.hasSuffix("！") || batch.hasSuffix("？")
+                            || batch.hasSuffix("；") || batch.hasSuffix("，") || batch.hasSuffix(".")
+                            || batch.hasSuffix("!") || batch.hasSuffix("?") || batch.hasSuffix(";") || batch.hasSuffix(","))
+                        batch += (needPause ? "。" : "") + nxt
                         pendingClauses.removeFirst()
                     }
-                    if emittedPcmBytes < kInitialCushionBytes {
+                    if stageIndex == 0 && emittedPcmBytes < kInitialCushionBytes {
                         ttsBusyInitialCushion = true
+                    } else {
+                        ttsBusyInitialCushion = false
                     }
+                    stageIndex += 1
                     queueCond.unlock()
 
                     if !speechStarted {
@@ -1161,7 +1179,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                 return false
             }
             pendingClauses.append(contentsOf: clauses)
-            if emittedPcmBytes < kInitialCushionBytes {
+            if stageIndex == 0 && emittedPcmBytes < kInitialCushionBytes {
                 ttsBusyInitialCushion = true
             }
             queueCond.broadcast()
@@ -1319,12 +1337,12 @@ public final class JarvisAgentEngine: @unchecked Sendable {
         let out = try ttsSession.synthesize(
             text: clause,
             voiceId: voiceId,
-            maxNewTokens: 256,
+            maxNewTokens: 1024,
             guardedDefaults: true,
             doSample: true,
             temperature: 0.6,
             topP: 0.9,
-            pcmCapacitySamples: 24000 * 30,
+            pcmCapacitySamples: 24000 * 90,
             onAudioChunk: { [weak self] _, f32Chunk, _ in
                 guard let self = self else { return false }
                 if self.currentEpoch() != turnEpoch {

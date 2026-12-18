@@ -2,11 +2,11 @@
 
 [English](README.md) | 简体中文
 
-基于 [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit) 构建的 macOS 本地常驻助手。在 Apple Silicon Metal 上本地运行语言模型，支持跨进程重启的加密持久记忆、macOS 原生菜单栏应用（`⌃⌥Space` 快捷键对讲）、CoreAudio 硬件回声消除语音打断，以及可选的语音与图像模型挂载。
+基于 [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit) 构建的 macOS 本地常驻助手。在 Apple M 系列芯片 Metal 上本地运行语言模型，支持跨进程重启的加密持久记忆、macOS 原生菜单栏应用（`⌃⌥Space` 快捷键对讲）、CoreAudio 硬件回声消除语音打断，以及可选的语音与图像模型挂载。
 
 ## 实机运行截图
 
-以下为 Apple M1 Max 本地 Metal 运行 `Jarvis`（`0.6.17`）的高清实拍界面：
+以下为 Apple M 系列芯片本地 Metal 运行 `Jarvis`（`0.6.17`）的高清实拍界面：
 
 | 全双工语音交互与空间问答面板 | 跨轮次持久记忆更正与准确召回 |
 | :---: | :---: |
@@ -15,7 +15,7 @@
 
 ## 环境要求
 
-- macOS 14.0 及以上（Apple Silicon `M1` / `M2` / `M3` / `M4`）
+- macOS 14.0 及以上（Apple M 系列芯片）
 - Xcode 16.0+ 或 Xcode Command Line Tools（`swift` 5.9+、`clang++`）
 - Python 3.10+（用于模型下载脚本与可选 Python 客户端）
 

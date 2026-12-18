@@ -2,11 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A local macOS assistant built on [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit). It runs a language model locally on Apple Silicon Metal with encrypted persistent memory across restarts, a native macOS menu bar app (`⌃⌥Space` push-to-talk), CoreAudio echo-cancelled voice barge-in, and optional speech and vision models.
+A local macOS assistant built on [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit). It runs a language model locally on Apple M-series Metal with encrypted persistent memory across restarts, a native macOS menu bar app (`⌃⌥Space` push-to-talk), CoreAudio echo-cancelled voice barge-in, and optional speech and vision models.
 
 ## Screenshots
 
-Real macOS runtime captures (`0.6.17` running locally on Apple M1 Max Metal):
+Real macOS runtime captures (`0.6.17` running locally on Apple M-series Metal):
 
 | Duplex Voice & Spatial Q&A HUD | Persistent Memory Revision Across Turns |
 | :---: | :---: |
@@ -15,7 +15,7 @@ Real macOS runtime captures (`0.6.17` running locally on Apple M1 Max Metal):
 
 ## Requirements
 
-- macOS 14.0 or later on Apple Silicon (`M1` / `M2` / `M3` / `M4`)
+- macOS 14.0 or later on Apple M-series chips
 - Xcode 16.0+ or Xcode Command Line Tools (`swift` 5.9+, `clang++`)
 - Python 3.10+ (used by `scripts/fetch_models.py` and the optional Python client)
 

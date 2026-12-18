@@ -4,6 +4,15 @@
 
 基于 [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit) 构建的 macOS 本地常驻助手。在 Apple Silicon Metal 上本地运行语言模型，支持跨进程重启的加密持久记忆、macOS 原生菜单栏应用（`⌃⌥Space` 快捷键对讲）、CoreAudio 硬件回声消除语音打断，以及可选的语音与图像模型挂载。
 
+## 实机运行截图
+
+以下为 Apple M1 Max 本地 Metal 运行 `Jarvis`（`0.6.17`）的高清实拍界面：
+
+| 全双工语音交互与空间问答面板 | 跨轮次持久记忆更正与准确召回 |
+| :---: | :---: |
+| ![全双工语音与空间问答面板](assets/screenshots/01-macos-duplex-voice-hud.png) | ![跨轮次持久记忆更正与召回](assets/screenshots/02-persistent-memory-revision.png) |
+| 本地 Metal 语言、语音识别与语音合成一体化运行，配合硬件回声消除打断，以 49.9 tok/s 回答空间记忆问题。 | 先写入会议室与投屏码，随后在对话中改口更新并拦截外部不可信输入，下一轮准确召回最新状态。 |
+
 ## 环境要求
 
 - macOS 14.0 及以上（Apple Silicon `M1` / `M2` / `M3` / `M4`）

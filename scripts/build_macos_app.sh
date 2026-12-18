@@ -12,13 +12,18 @@ APP_NAME="${JARVIS_APP_NAME:-Jarvis}"
 BUNDLE_ID="${JARVIS_BUNDLE_ID:-com.atomgradient.chronos.jarvis}"
 APP_BUNDLE="${BUILD_OUT}/${APP_NAME}.app"
 
+SWIFT_BUILD_FLAGS=()
+if swift build --help 2>&1 | grep -q -- '--build-system'; then
+  SWIFT_BUILD_FLAGS+=(--build-system native)
+fi
+
 echo "[1/4] Building SwiftPM targets (chronos-jarvis-daemon + chronos-jarvis-menubar) against ChronosKit v0.6.17 ..."
 (
   cd "$ROOT_DIR"
-  swift build -c release
+  swift build "${SWIFT_BUILD_FLAGS[@]+"${SWIFT_BUILD_FLAGS[@]}"}" -c release
 )
 
-BIN_DIR="$(cd "$ROOT_DIR" && swift build -c release --show-bin-path)"
+BIN_DIR="$(cd "$ROOT_DIR" && swift build "${SWIFT_BUILD_FLAGS[@]+"${SWIFT_BUILD_FLAGS[@]}"}" -c release --show-bin-path)"
 
 echo "[2/4] Compiling CoreAudio VoiceProcessingIO Barge-In Daemon & running ASan+UBSan self-tests ..."
 mkdir -p "$BUILD_OUT"

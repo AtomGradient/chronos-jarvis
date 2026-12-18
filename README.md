@@ -4,6 +4,15 @@ English | [简体中文](README.zh-CN.md)
 
 A local macOS assistant built on [Chronos SDK 0.6.17](https://github.com/AtomGradient/chronos-kit). It runs a language model locally on Apple Silicon Metal with encrypted persistent memory across restarts, a native macOS menu bar app (`⌃⌥Space` push-to-talk), CoreAudio echo-cancelled voice barge-in, and optional speech and vision models.
 
+## Screenshots
+
+Real macOS runtime captures (`0.6.17` running locally on Apple M1 Max Metal):
+
+| Duplex Voice & Spatial Q&A HUD | Persistent Memory Revision Across Turns |
+| :---: | :---: |
+| ![Duplex voice and spatial Q&A HUD](assets/screenshots/01-macos-duplex-voice-hud.png) | ![Persistent memory revision across turns](assets/screenshots/02-persistent-memory-revision.png) |
+| Local Metal language, speech, and echo-cancelled voice console answering grounded spatial questions at 49.9 tok/s. | Storing a room and code, revising both in a later turn, blocking untrusted edits, and recalling the updated values. |
+
 ## Requirements
 
 - macOS 14.0 or later on Apple Silicon (`M1` / `M2` / `M3` / `M4`)

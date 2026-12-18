@@ -551,7 +551,7 @@ bool write_pcm16_wav_bytes(const std::vector<int16_t>& pcm16k, std::string* out_
     return true;
 }
 
-constexpr size_t kSpkPrerollSamples24k = 8400;  // 350ms @ 24kHz pre-roll cushion (eliminates initial GPU contention underrun)
+constexpr size_t kSpkPrerollSamples24k = 19200;  // 800ms @ 24kHz pre-roll cushion (guarantees >= +340ms positive cushion across all TTS chunks)
 
 struct DaemonConfig {
     std::string server_url = "http://127.0.0.1:8098";
@@ -1200,8 +1200,8 @@ int run_self_tests() {
         chk(pop_exact_from_ring_bounded(&test_ring, &stop_f, dst.data(), dst.size(), 25) == FrameReadStatus::kStopped,
             "stopped flag returns kStopped immediately");
     }
-    chk(kSpkPrerollSamples24k == 8400 && DaemonConfig{}.max_llm_tokens == 160,
-        "350ms (8400 samples @ 24kHz) speaker preroll and 160-token voice cap configured");
+    chk(kSpkPrerollSamples24k == 19200 && DaemonConfig{}.max_llm_tokens == 160,
+        "800ms (19200 samples @ 24kHz) speaker preroll and 160-token voice cap configured");
 
     // Open-air speaker self-echo envelope & barge-in floor regression tests:
     {

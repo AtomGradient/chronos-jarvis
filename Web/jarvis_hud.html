@@ -466,7 +466,7 @@ async function streamAskSSE(queryText, opts = {}) {
     for (let i = 0; i < nSamp; i++) f32[i] = dv.getInt16(i * 2, true) / 32768.0;
 
     if (!startedAudio) {
-      nextAudioTime = dxPlayCtx.currentTime + 0.04;
+      nextAudioTime = dxPlayCtx.currentTime + 0.45;
       startedAudio = true;
     }
     const abuf = dxPlayCtx.createBuffer(1, f32.length, 24000);

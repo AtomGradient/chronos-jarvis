@@ -1052,8 +1052,11 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
         if let ttsSession = self.tts, let audioCb = onAudioChunkInt16 {
             let ttsCaps = try? ttsSession.capabilities()
-            let maxBatchUtf8Bytes = max(96, (ttsCaps?.maxTextBytes ?? 240) - 8)
-            let maxTtsTokens: Int32 = max(128, min(1024, ttsCaps?.maxNewTokens ?? 384))
+            let hardMaxBytes = max(120, (ttsCaps?.maxTextBytes ?? 240) - 8)
+            // Keep each TTS call in the 45~70 Chinese-char sweet spot (~135-210 UTF-8 bytes) so Talker KV-cache
+            // stays short (<140 codec frames) and runs faster than 1.2x real-time without long-sequence slowdown.
+            let maxBatchUtf8Bytes = min(216, hardMaxBytes)
+            let maxTtsTokens: Int32 = min(320, max(160, ttsCaps?.maxNewTokens ?? 320))
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
                 defer {
                     queueCond.lock()
@@ -1094,7 +1097,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
                         queueCond.unlock()
                         return
                     }
-                    let stageByteBudget = (stageIndex == 0) ? min(180, maxBatchUtf8Bytes) : maxBatchUtf8Bytes
+                    let stageByteBudget = (stageIndex == 0) ? min(135, maxBatchUtf8Bytes) : maxBatchUtf8Bytes
                     var batch = pendingClauses.removeFirst()
                     if batch.utf8.count > maxBatchUtf8Bytes {
                         let safeChars = max(24, (maxBatchUtf8Bytes / 3) - 4)

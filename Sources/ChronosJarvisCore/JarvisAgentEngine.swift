@@ -207,7 +207,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
     /// Serializes all stateful Metal / `ChronosBrain` / ASR / VLM / TTS operations single-flight.
     private let computeLock = NSRecursiveLock()
     /// Protects lightweight UI/HTTP telemetry state for non-blocking status polling & instant barge-in.
-    private let stateLock = NSLock()
+    private let stateLock = NSRecursiveLock()
     private var isClosed = false
 
     // Live runtime state (protected by `stateLock`)
@@ -2285,7 +2285,7 @@ public final class JarvisAgentEngine: @unchecked Sendable {
 
         stateLock.lock()
         activeReplyPartial = ""
-        if !wasInterrupted && self.currentEpoch() == turnEpoch {
+        if !wasInterrupted && self.activeEpoch == turnEpoch {
             if source == "vpio_bargein" && emittedPcmBytes > 0 && externalSpeakerPlaying {
                 currentStatus = "SPEAKING"
                 pendingObservationAfterPlayback = true

@@ -940,26 +940,54 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             stateLock.unlock()
         }
 
-        let out = try ttsSession.synthesize(
-            text: text,
-            voiceId: voiceId,
-            onAudioChunk: { [weak self] _, f32Chunk, _ in
-                let pcmData = Self.float32ToInt16LEData(f32Chunk)
-                if let self = self, !f32Chunk.isEmpty {
-                    var sumSq: Double = 0.0
-                    for v in f32Chunk { sumSq += Double(v * v) }
-                    let rms = sqrt(sumSq / Double(f32Chunk.count))
-                    self.stateLock.lock()
-                    self.speakerRmsNorm = min(1.0, rms)
-                    self.stateLock.unlock()
+        let clauses = JarvisWakeParser.splitIntoSpokenClauses(text)
+        guard !clauses.isEmpty else {
+            return Data()
+        }
+
+        var fullPCM = Data()
+        var abortedByCaller = false
+
+        for clause in clauses {
+            if abortedByCaller { break }
+            var streamedClauseBytes = Data()
+            let out = try ttsSession.synthesize(
+                text: clause,
+                voiceId: voiceId,
+                maxNewTokens: 384,
+                guardedDefaults: true,
+                doSample: true,
+                temperature: 0.6,
+                topP: 0.9,
+                pcmCapacitySamples: 24000 * 45,
+                onAudioChunk: { [weak self] _, f32Chunk, _ in
+                    let pcmData = Self.float32ToInt16LEData(f32Chunk)
+                    if let self = self, !f32Chunk.isEmpty {
+                        var sumSq: Double = 0.0
+                        for v in f32Chunk { sumSq += Double(v * v) }
+                        let rms = sqrt(sumSq / Double(f32Chunk.count))
+                        self.stateLock.lock()
+                        self.speakerRmsNorm = min(1.0, rms)
+                        self.stateLock.unlock()
+                    }
+                    streamedClauseBytes.append(pcmData)
+                    if let cb = onChunkInt16 {
+                        let keepGoing = cb(pcmData)
+                        if !keepGoing {
+                            abortedByCaller = true
+                        }
+                        return keepGoing
+                    }
+                    return true
                 }
-                if let cb = onChunkInt16 {
-                    return cb(pcmData)
-                }
-                return true
+            )
+            if !streamedClauseBytes.isEmpty {
+                fullPCM.append(streamedClauseBytes)
+            } else {
+                fullPCM.append(Self.float32ToInt16LEData(out.pcmSamples))
             }
-        )
-        return Self.float32ToInt16LEData(out.pcmSamples)
+        }
+        return fullPCM
     }
 
     public static func float32ToInt16LEData(_ samples: [Float]) -> Data {
@@ -1187,12 +1215,17 @@ public final class JarvisAgentEngine: @unchecked Sendable {
             ]
         }
 
+        let modelShortName = config.modelIdOrPath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .last.map(String.init) ?? config.modelIdOrPath
+        let accelLabel = cachedBackendName.lowercased().contains("metal") ? "本机芯片加速" : "本机运行"
         let summaryLines = [
-            "SDK: ChronosKit v0.6.17 (H/C ⊥ E_m, Capsule Format=3 Anti-Bleed)",
-            "LLM: \(config.modelIdOrPath) (\(cachedBackendName) · \(cachedDeviceName))",
-            "Memory: Gen #\(syncedGen) · Hot Slots=\(cachedActiveHotSlots)/\(cachedMaxHotSlots) · Cold Records=\(cachedColdRecordCount)",
-            "Epistemic: .v9ek=\(cachedHasV9ek ? "ON" : "OFF") · Tier-1=\(cachedTier1Calls) · Tier-2 VSP1=\(cachedTier2Calls) (gen_tok=\(cachedTier2GenTokens))",
+            "本地模型：\(modelShortName)（\(accelLabel) · \(cachedDeviceName)）",
+            "记忆：近期记忆 \(cachedActiveHotSlots) 条 · 历史记录 \(cachedColdRecordCount) 条 · 已更新 \(syncedGen) 次",
+            "记忆核对：快速核对 \(cachedTier1Calls) 次 · 深度核对 \(cachedTier2Calls) 次 · 外部不可信信息篡改个人记忆 \(cachedUntrustedOverwriteLeaks) 次",
+            "隐私：对话与记忆全部加密保存在本机，不上传云端",
         ]
+        _ = (cachedMaxHotSlots, cachedHasV9ek, cachedTier2GenTokens)
 
         return [
             "ok": true,

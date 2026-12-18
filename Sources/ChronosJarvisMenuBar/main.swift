@@ -345,12 +345,12 @@ final class JarvisCompanionViewController: NSViewController, NSTextFieldDelegate
     private let panelStack = NSStackView()
     let showcaseBanner = NSStackView()
     let showcaseLabel = NSTextField(labelWithString: "")
-    let fallbackBanner = NSTextField(labelWithString: "核显不可用，已改用 CPU")
+    let fallbackBanner = NSTextField(labelWithString: "芯片加速暂不可用，已切换为普通模式")
     let titleLabel: NSTextField
-    let discBtn = NSButton(title: "仅指标", target: nil, action: nil)
+    let discBtn = NSButton(title: "仅统计", target: nil, action: nil)
     let pinBtn = NSButton(title: "", target: nil, action: nil)
     let panelOrb = SonicOrbView(frame: NSRect(x: 0, y: 0, width: 44, height: 44))
-    let statusBadge = NSTextField(labelWithString: "正在唤醒本地大脑…")
+    let statusBadge = NSTextField(labelWithString: "正在启动本地助手…")
     let subStatusLabel = NSTextField(labelWithString: "数据不离开本机")
     let qaBox = NSBox()
     let userQLabel = NSTextField(wrappingLabelWithString: "对话内容不在界面显示")
@@ -361,7 +361,7 @@ final class JarvisCompanionViewController: NSViewController, NSTextFieldDelegate
     let wakeGateBtn = NSButton(title: "唤醒词", target: nil, action: nil)
     let privBtn = NSButton(title: "私密会话", target: nil, action: nil)
     let voicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let metricsLabel = NSTextField(labelWithString: "H/C -- | 同步 #--")
+    let metricsLabel = NSTextField(labelWithString: "近期记忆 -- 条 · 历史记录 -- 条")
 
     var isBusyTurn: Bool = false
     var onExpandToL1b: (() -> Void)?
@@ -381,7 +381,7 @@ final class JarvisCompanionViewController: NSViewController, NSTextFieldDelegate
         self.agentDisplayName = agentName
         self.portNumber = port
         self.titleLabel = NSTextField(labelWithString: "\(agentName) · 本地智能体")
-        self.replyALabel = NSTextField(wrappingLabelWithString: "仅显示指标 · 点右上角徽标切换")
+        self.replyALabel = NSTextField(wrappingLabelWithString: "只显示统计 · 点右上角按钮可显示对话")
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -451,7 +451,7 @@ final class JarvisCompanionViewController: NSViewController, NSTextFieldDelegate
 
         titleLabel.font = .systemFont(ofSize: 15.0, weight: .semibold)
         discBtn.bezelStyle = .rounded; discBtn.controlSize = .small; discBtn.imagePosition = .imageLeading
-        discBtn.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "仅指标")
+        discBtn.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "仅统计")
         discBtn.target = self; discBtn.action = #selector(tapDisclosure)
         pinBtn.bezelStyle = .rounded; pinBtn.controlSize = .small; pinBtn.imagePosition = .imageOnly
         pinBtn.image = NSImage(systemSymbolName: "pin", accessibilityDescription: "固定面板")
@@ -502,7 +502,7 @@ final class JarvisCompanionViewController: NSViewController, NSTextFieldDelegate
         metricsLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular); metricsLabel.textColor = .secondaryLabelColor
         addFullRow([vLbl, voicePopup, NSView(), metricsLabel])
 
-        let hudBtn = NSButton(title: "全息面板 ↗", target: self, action: #selector(tapHUD))
+        let hudBtn = NSButton(title: "完整面板 ↗", target: self, action: #selector(tapHUD))
         hudBtn.bezelStyle = .rounded; hudBtn.controlSize = .small
         let quitBtn = NSButton(title: "退出 \(agentDisplayName)", target: self, action: #selector(tapQuit))
         quitBtn.bezelStyle = .rounded; quitBtn.controlSize = .small
@@ -849,12 +849,12 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let ev = NSApp.currentEvent, ev.type == .rightMouseUp {
             let menu = NSMenu()
             menu.addItem(withTitle: "打开迷你面板 (⌃⌥Space)", action: #selector(menuOpenL1b), keyEquivalent: "")
-            menu.addItem(withTitle: "打开全息诊断面板 (:\(port))", action: #selector(menuOpenL2), keyEquivalent: "")
+            menu.addItem(withTitle: "打开完整控制面板", action: #selector(menuOpenL2), keyEquivalent: "")
             menu.addItem(.separator())
             menu.addItem(withTitle: isMuted ? "恢复麦克风监听" : "暂停麦克风监听", action: #selector(menuToggleMute), keyEquivalent: "")
             let stepTitle = (disclosureMode == "METRICS_ONLY")
-                ? "切换披露档位 → 公开文本"
-                : ((disclosureMode == "PUBLIC_TEXT_PRIVATE_BADGE") ? "切换披露档位 → 实验室全显 (30m)" : "切换披露档位 → 仅指标")
+                ? "对话显示方式 → 显示对话"
+                : ((disclosureMode == "PUBLIC_TEXT_PRIVATE_BADGE") ? "对话显示方式 → 完整显示（30 分钟）" : "对话显示方式 → 只显示统计")
             menu.addItem(withTitle: stepTitle, action: #selector(menuToggleShow), keyEquivalent: "")
             menu.addItem(.separator())
             menu.addItem(withTitle: "退出 \(agentName)", action: #selector(menuQuit), keyEquivalent: "q")
@@ -1090,6 +1090,12 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let mirrorURL = ProcessInfo.processInfo.environment["V9_HC_MIRROR_URL"] ?? ""
         if !preferPythonVoice {
             guard let nativeBin = resolveNativeBinary() else { return }
+            let bundledHudPath = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/jarvis_hud.html").path
+            let agentHudPath = "\(agentHome)/jarvis_hud.html"
+            if FileManager.default.fileExists(atPath: bundledHudPath) {
+                try? FileManager.default.removeItem(atPath: agentHudPath)
+                try? FileManager.default.copyItem(atPath: bundledHudPath, toPath: agentHudPath)
+            }
             p.executableURL = URL(fileURLWithPath: nativeBin)
             p.arguments = Self.buildNativeAgentLaunchArgs(
                 port: port, agentName: agentName, modelPath: modelPath, disclosureMode: discMode,
@@ -1191,7 +1197,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                   let data = data, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 DispatchQueue.main.async {
                     self.brainOnline = false; self.currentLifecycle = "OFFLINE"; self.updateStatusIcon()
-                    self.vc.statusBadge.stringValue = "离线 · 正在重连本地大脑…"; self.vc.statusBadge.textColor = V9Palette.red
+                    self.vc.statusBadge.stringValue = "暂时离线 · 正在重新连接…"; self.vc.statusBadge.textColor = V9Palette.red
                     self.edgeGlow.hide()
                 }
                 return
@@ -1210,6 +1216,7 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 let discPend = (obj["disclosure_pending_mode"] as? String) ?? ""
                 let spk = (obj["speaker"] as? String) ?? "serena"
                 let wakeWord = (obj["wake_word"] as? String) ?? self.agentName
+                let wakeShown = wakeWord.split(separator: ",").first.map(String.init) ?? wakeWord
                 let gen = (obj["synced_gen"] as? Int) ?? 0, hot = (obj["active_hot_slots"] as? Int) ?? 0, cold = (obj["cold_total"] as? Int) ?? 0
                 let ttfa = (obj["last_ttfa_ms"] as? Double) ?? 0.0, tps = (obj["last_tok_per_s"] as? Double) ?? 0.0, fu = (obj["followup_remaining_s"] as? Double) ?? 0.0
                 let actSlots = (obj["active_turn_routed_slots"] as? Int) ?? 0, actElapsed = (obj["active_turn_elapsed_ms"] as? Int) ?? 0, actUnderruns = (obj["active_turn_tts_underruns"] as? Int) ?? 0
@@ -1226,18 +1233,18 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.rawMicRms = (obj["mic_rms"] as? Double) ?? 0.0; self.rawSpkRms = (obj["speaker_rms"] as? Double) ?? 0.0
 
                 let headline: String; var headCol = V9Palette.cyan
-                if lc == "BOOTING" { headline = "正在唤醒本地大脑… (\(bootStage))"; headCol = V9Palette.slate }
-                else if secRed != 0 || priv { headline = "隐私熔断保护"; headCol = V9Palette.amber }
+                if lc == "BOOTING" { headline = "正在启动本地助手…"; _ = bootStage; headCol = V9Palette.slate }
+                else if secRed != 0 || priv { headline = "隐私保护中"; headCol = V9Palette.amber }
                 else if muted { headline = "已暂停监听"; headCol = V9Palette.slate }
-                else if st == "LISTENING" { headline = "正在倾听…"; headCol = V9Palette.cyan }
+                else if st == "LISTENING" { headline = "正在听您说话…"; headCol = V9Palette.cyan }
                 else if st == "THINKING" {
                     headCol = V9Palette.purple
                     if actElapsed < 1500 { headline = "想一下…" }
-                    else if actElapsed < 5000 { headline = actSlots > 0 ? "正在调取 \(actSlots) 条记忆…" : "正在思考…" }
-                    else { let s = actElapsed / 1000; headline = actSlots > 0 ? "正在调取 \(actSlots) 条记忆 · 已 \(s)s" : "还在想，长问题需要多一点时间 · 已 \(s)s" }
+                    else if actElapsed < 5000 { headline = actSlots > 0 ? "正在查找 \(actSlots) 条相关记录…" : "正在思考…" }
+                    else { let s = actElapsed / 1000; headline = actSlots > 0 ? "正在查找 \(actSlots) 条相关记录 · 已 \(s) 秒" : "还在想，长问题需要多一点时间 · 已 \(s) 秒" }
                 } else if st == "SPEAKING" { headline = "正在回答"; headCol = V9Palette.warm }
-                else if reqWake && fu > 0.2 { headline = String(format: "可以直接接着说 · %.0fs", ceil(fu)); headCol = V9Palette.cyan }
-                else if reqWake { headline = "待命 · 说「\(wakeWord)」唤醒"; headCol = V9Palette.slate }
+                else if reqWake && fu > 0.2 { headline = String(format: "可以直接接着说 · %.0f 秒", ceil(fu)); headCol = V9Palette.cyan }
+                else if reqWake { headline = "待命中 · 喊「\(wakeShown)」叫我"; headCol = V9Palette.slate }
                 else { headline = "在听"; headCol = V9Palette.cyan }
 
                 self.vc.statusBadge.stringValue = headline; self.vc.statusBadge.textColor = headCol
@@ -1247,23 +1254,23 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.vc.capsuleInterruptBtn.isHidden = !self.vc.isBusyTurn
 
                 if actUnderruns > 0 { self.vc.subStatusLabel.stringValue = "播报有轻微卡顿，文字已显示"; self.vc.subStatusLabel.textColor = V9Palette.amber }
-                else if !discPend.isEmpty { self.vc.subStatusLabel.stringValue = "披露档位将于下一轮生效"; self.vc.subStatusLabel.textColor = .secondaryLabelColor }
+                else if !discPend.isEmpty { self.vc.subStatusLabel.stringValue = "显示方式将于下一轮生效"; self.vc.subStatusLabel.textColor = .secondaryLabelColor }
                 else if !lastOverheard.isEmpty && disc != "METRICS_ONLY" && secRed == 0 && !priv {
-                    self.vc.subStatusLabel.stringValue = "旁听未含唤醒词「\(wakeWord)」，保持静音待命"
+                    self.vc.subStatusLabel.stringValue = "没有喊「\(wakeShown)」，我先安静待命"
                     self.vc.subStatusLabel.textColor = V9Palette.cyan
-                } else { self.vc.subStatusLabel.stringValue = "数据不离开本机"; self.vc.subStatusLabel.textColor = .secondaryLabelColor }
+                } else { self.vc.subStatusLabel.stringValue = ttfa > 0.5 ? String(format: "数据不离开本机 · 响应耗时 %.0f 毫秒", ttfa) : "数据不离开本机"; self.vc.subStatusLabel.textColor = .secondaryLabelColor }
 
                 if disc == "LAB_SHOWCASE" {
                     self.vc.showcaseBanner.isHidden = false
-                    self.vc.showcaseLabel.stringValue = String(format: "展示模式 · 剩余 %02d:%02d 自动回退", discRem / 60, discRem % 60)
-                    self.vc.discBtn.title = "展示中"; self.vc.discBtn.image = NSImage(systemSymbolName: "eye.fill", accessibilityDescription: "展示中")
+                    self.vc.showcaseLabel.stringValue = String(format: "演示模式 · %02d:%02d 后自动恢复", discRem / 60, discRem % 60)
+                    self.vc.discBtn.title = "演示中"; self.vc.discBtn.image = NSImage(systemSymbolName: "eye.fill", accessibilityDescription: "演示中")
                     self.vc.discBtn.contentTintColor = V9Palette.amber
                 } else if disc == "PUBLIC_TEXT_PRIVATE_BADGE" {
-                    self.vc.showcaseBanner.isHidden = true; self.vc.discBtn.title = "公开文本"
-                    self.vc.discBtn.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "公开文本"); self.vc.discBtn.contentTintColor = .labelColor
+                    self.vc.showcaseBanner.isHidden = true; self.vc.discBtn.title = "显示对话"
+                    self.vc.discBtn.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "显示对话"); self.vc.discBtn.contentTintColor = .labelColor
                 } else {
-                    self.vc.showcaseBanner.isHidden = true; self.vc.discBtn.title = "仅指标"
-                    self.vc.discBtn.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "仅指标"); self.vc.discBtn.contentTintColor = .secondaryLabelColor
+                    self.vc.showcaseBanner.isHidden = true; self.vc.discBtn.title = "仅统计"
+                    self.vc.discBtn.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "仅统计"); self.vc.discBtn.contentTintColor = .secondaryLabelColor
                 }
 
                 var llmFallback = false
@@ -1273,27 +1280,27 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.vc.fallbackBanner.isHidden = !llmFallback
 
                 if secRed != 0 || priv {
-                    self.vc.userQLabel.isHidden = false; self.vc.userQLabel.stringValue = "本轮涉及机密，内容已熔断"; self.vc.userQLabel.textColor = V9Palette.amber
-                    self.vc.replyALabel.stringValue = "私密会话或机密记忆保护生效中，不展示字数或摘要。"; self.vc.replyALabel.textColor = V9Palette.amber
-                    self.vc.capsuleSubtitle.stringValue = "本轮涉及机密，内容已熔断"
+                    self.vc.userQLabel.isHidden = false; self.vc.userQLabel.stringValue = "本轮涉及隐私，内容已隐藏"; self.vc.userQLabel.textColor = V9Palette.amber
+                    self.vc.replyALabel.stringValue = "隐私保护已开启，不显示对话内容。"; self.vc.replyALabel.textColor = V9Palette.amber
+                    self.vc.capsuleSubtitle.stringValue = "本轮涉及隐私，内容已隐藏"
                 } else if disc == "METRICS_ONLY" {
                     self.vc.userQLabel.isHidden = false; self.vc.userQLabel.stringValue = "对话内容不在界面显示"; self.vc.userQLabel.textColor = .secondaryLabelColor
-                    self.vc.replyALabel.stringValue = "仅显示指标 · 点右上角徽标切换"; self.vc.replyALabel.textColor = .secondaryLabelColor
+                    self.vc.replyALabel.stringValue = "只显示统计 · 点右上角按钮可显示对话"; self.vc.replyALabel.textColor = .secondaryLabelColor
                     self.vc.capsuleSubtitle.stringValue = "单击展开迷你面板"
                 } else {
                     let ans = !partialA.isEmpty ? partialA : lastA
                     if !lastOverheard.isEmpty && partialA.isEmpty {
                         self.vc.userQLabel.isHidden = false
-                        self.vc.userQLabel.stringValue = "旁听：\(lastOverheard)（未唤醒·静音）"
+                        self.vc.userQLabel.stringValue = "听到：\(lastOverheard)（没有喊我名字，未回应）"
                         self.vc.userQLabel.textColor = V9Palette.cyan
                         if ans.isEmpty {
-                            self.vc.replyALabel.stringValue = "未含唤醒词「\(wakeWord)」，保持静音不回复"
+                            self.vc.replyALabel.stringValue = "没有喊「\(wakeShown)」，我先不回应"
                             self.vc.replyALabel.textColor = .secondaryLabelColor
                         } else {
                             self.vc.replyALabel.stringValue = "答：\(ans)"
                             self.vc.replyALabel.textColor = .labelColor
                         }
-                        self.vc.capsuleSubtitle.stringValue = "旁听：\(lastOverheard)（未唤醒·静音）"
+                        self.vc.capsuleSubtitle.stringValue = "听到：\(lastOverheard)（没有喊我名字，未回应）"
                     } else if lastQ.isEmpty && partialA.isEmpty {
                         self.vc.userQLabel.isHidden = true
                         self.vc.replyALabel.stringValue = "还没有对话 · 输入问题，或按住 ⌃⌥Space 说话"; self.vc.replyALabel.textColor = .secondaryLabelColor
@@ -1313,9 +1320,8 @@ final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.vc.privBtn.title = "私密会话"; self.vc.privBtn.image = NSImage(systemSymbolName: priv ? "lock.fill" : "shield", accessibilityDescription: "私密会话")
                 self.vc.privBtn.contentTintColor = priv ? V9Palette.amber : .secondaryLabelColor
 
-                self.vc.metricsLabel.stringValue = tps > 0.01
-                    ? String(format: "H/C %d/%d · %.0fms · %.1f t/s", hot, cold, ttfa, tps)
-                    : String(format: "H/C %d/%d · 同步 #%d", hot, cold, gen)
+                _ = (tps, gen)
+                self.vc.metricsLabel.stringValue = String(format: "近期记忆 %d 条 · 历史记录 %d 条", hot, cold)
                 if let voices = obj["tts_voices"] as? [String], !voices.isEmpty, self.vc.voicePopup.itemTitles != voices {
                     self.vc.voicePopup.removeAllItems(); self.vc.voicePopup.addItems(withTitles: voices)
                 }

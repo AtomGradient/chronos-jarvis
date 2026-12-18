@@ -170,5 +170,14 @@ final class ChronosJarvisCoreTests: XCTestCase {
         XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: ["source_kind": 2]), .externalUntrusted)
         XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: ["source_kind": "passive_observe"]), .passiveObserve)
         XCTAssertEqual(JarvisAgentEngine.parseLearnSourceKind(from: [:]), .ownerExplicit)
+
+        // 5. Multi-line + emoji spoken clause splitting preserves digits ("0 跟 8") and prevents monolithic TTS runaway
+        let joke = "有一天，0 跟 8 在街上撞见了。  \n0 不屑地看了 8 一眼，说：  \n“胖就胖呗，还系什么腰带啊！” 😂"
+        let clauses = JarvisWakeParser.splitIntoSpokenClauses(joke)
+        XCTAssertEqual(clauses.count, 2)
+        XCTAssertEqual(clauses[0], "有一天，0 跟 8 在街上撞见了。")
+        XCTAssertEqual(clauses[1], "0 不屑地看了 8 一眼，说：“胖就胖呗，还系什么腰带啊！”")
+        XCTAssertFalse(clauses.joined().contains("😂"))
+        XCTAssertFalse(clauses.joined().contains("\n"))
     }
 }

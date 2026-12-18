@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Chronos V9 · 具身持续学习智能体全息面板</title>
+  <title>本地语音助手 · 控制面板</title>
   <style>
     :root {
       --bg: #050811;
@@ -149,16 +149,16 @@
 <body>
   <div class="topbar">
     <div class="brand">
-      <span class="badge-gold" id="brandBadge">CHRONOS V9 · 本体中枢</span>
+      <span class="badge-gold" id="brandBadge">本地助手</span>
       <div>
-        <div class="title" id="brandTitle">CHRONOS V9 具身持续学习语音智能体</div>
-        <div class="subtitle" id="subNode">正在连接本地 Chronos V9 原生运行时...</div>
+        <div class="title" id="brandTitle">会记事的本地语音助手</div>
+        <div class="subtitle" id="subNode">正在连接本机助手…</div>
       </div>
     </div>
     <div class="pills" style="align-items:center;">
-      <span class="pill cyan" id="pillGen">V9 Gen --</span>
-      <span class="pill emerald" id="pillPerf">TTFA -- ms · -- tok/s</span>
-      <span class="pill gold" id="pillMem">后端 -- · 工具槽 --</span>
+      <span class="pill cyan" id="pillGen">近期记忆 -- 条 · 历史记录 -- 条</span>
+      <span class="pill emerald" id="pillPerf">响应耗时 -- 毫秒</span>
+      <span class="pill gold" id="pillMem">本机运行 · 语音识别 -- · 语音播报 --</span>
       <button id="fsBtn" onclick="toggleFullscreen()" style="padding:5px 11px;font-size:12px;">⛶ 全屏触控</button>
     </div>
   </div>
@@ -167,32 +167,32 @@
     <div class="card">
       <div class="orb-wrap">
         <canvas id="orb" width="540" height="540"></canvas>
-        <div class="state-tag" id="stateTag">STANDBY · 待命监听</div>
+        <div class="state-tag" id="stateTag">待命中 · 随时可以叫我</div>
 
         <div class="followup-wrap">
           <div class="followup-label">
-            <span>免唤醒连续对话窗口 (30s)</span>
-            <span id="followupTxt">待唤醒「贾维斯」</span>
+            <span>不用喊名字也能接着聊（30 秒）</span>
+            <span id="followupTxt">喊「贾维斯」开始对话</span>
           </div>
           <div class="followup-bar"><div class="followup-fill" id="followupFill"></div></div>
         </div>
 
         <div class="btn-row">
-          <button class="ptt" id="duplexBtn" onclick="toggleDuplex()">🟢 开启全双工连续对话 (WebAudio 免唤醒打断)</button>
+          <button class="ptt" id="duplexBtn" onclick="toggleDuplex()">🟢 开启连续对话（可随时插话）</button>
           <button id="pttBtn">🎙 按住单次说话</button>
-          <button class="stop" id="stopBtn">⏹ 打断播报 (Barge-In)</button>
+          <button class="stop" id="stopBtn">⏹ 停止播报</button>
         </div>
 
         <div class="input-row">
-          <input type="text" id="cmdInput" placeholder="输入指令、记忆更新或自省问题（自动语音播报）..." />
+          <input type="text" id="cmdInput" placeholder="输入问题，或告诉我需要记住的事（会语音回答）…" />
           <button id="sendBtn">发送并播报</button>
         </div>
 
         <div class="btn-row">
           <button onclick="quickAsk('请总结一下你现在的记忆情况')">📊 记忆总览</button>
-          <button onclick="quickAsk('你现在内部记忆结构有多少个活跃槽H和冷归档C？接入了哪些信源？')">🧠 本体结构自省</button>
-          <button onclick="triggerIdleSws()">🌙 深睡眠巩固(SWS)</button>
-          <button onclick="quickAsk('保持闭嘴，直到我发出明确指令')">🤫 待命唤醒门控</button>
+          <button onclick="quickAsk('你现在记住了多少件事？最近记下了哪些？')">🧠 你都记得什么</button>
+          <button onclick="triggerIdleSws()">🌙 整理记忆</button>
+          <button onclick="quickAsk('保持闭嘴，直到我发出明确指令')">🤫 暂停旁听（喊我名字再回应）</button>
         </div>
 
         <div class="cfg-grid">
@@ -209,15 +209,15 @@
             <input type="checkbox" id="proactiveChk" checked onchange="pushCfg()" />
           </div>
           <div class="cfg-item">
-            <span>本机麦克风常驻唤醒</span>
+            <span>随时听候召唤（麦克风常开）</span>
             <input type="checkbox" id="micChk" checked onchange="pushCfg()" />
           </div>
           <div class="cfg-item" style="grid-column: 1 / -1;">
-            <span>面板原文披露档位</span>
+            <span>对话内容显示方式</span>
             <select id="discSelect" onchange="setDisclosureMode(this.value)">
-              <option value="METRICS_ONLY">METRICS_ONLY (仅指标脱敏)</option>
-              <option value="PUBLIC_TEXT_PRIVATE_BADGE">PUBLIC_TEXT_PRIVATE_BADGE (公私分流)</option>
-              <option value="LAB_SHOWCASE">LAB_SHOWCASE (展演显示原文)</option>
+              <option value="METRICS_ONLY">只显示统计（隐藏对话）</option>
+              <option value="PUBLIC_TEXT_PRIVATE_BADGE">显示对话（隐私内容自动遮挡）</option>
+              <option value="LAB_SHOWCASE">完整显示（演示用，30 分钟后恢复）</option>
             </select>
           </div>
         </div>
@@ -226,31 +226,31 @@
 
     <div class="card">
       <div class="sec-title">
-        <span>实时本体内感受与多模态环境融合状态 (S_self &amp; H/C)</span>
-        <span style="font-size:12px;color:var(--cyan)" id="shaBadge">2FA SHA-256 已验签</span>
+        <span>助手当前状态与周围环境</span>
+        <span style="font-size:12px;color:var(--cyan)" id="shaBadge">🔒 记忆已加密保存</span>
       </div>
-      <div class="office-box" id="officeBox">正在同步 Chronos V9 持续学习本体状态...</div>
+      <div class="office-box" id="officeBox">正在读取助手状态…</div>
 
       <div class="sec-title">
-        <span>当前语音与文本实时交互 (端侧数据不出机)</span>
-        <button id="discBtn" onclick="toggleDisclosureMode()" style="padding:4px 10px;font-size:11.5px;border-color:var(--gold);color:var(--gold);">🔒 仅指标脱敏 · 点击显示原文</button>
+        <span>当前对话（数据不离开本机）</span>
+        <button id="discBtn" onclick="toggleDisclosureMode()" style="padding:4px 10px;font-size:11.5px;border-color:var(--gold);color:var(--gold);">🔒 只显示统计 · 点击显示对话</button>
       </div>
       <div class="live-qa">
-        <div class="qa-q" id="liveQ">问：等待语音唤醒「贾维斯」...</div>
-        <div class="qa-a" id="liveA">贾维斯物理本体中枢已就绪，随时待命。</div>
-        <div class="qa-meta" id="liveMeta">ASR -- ms | TTFA -- ms | V9 写入: --</div>
+        <div class="qa-q" id="liveQ">问：喊「贾维斯」开始提问…</div>
+        <div class="qa-a" id="liveA">贾维斯已就绪，随时为您服务。</div>
+        <div class="qa-meta" id="liveMeta">响应耗时 -- 毫秒</div>
       </div>
 
-      <div class="sec-title"><span>对话与双向持续学习演化日志 (POST /learn &amp; /ambient/action)</span></div>
+      <div class="sec-title"><span>最近对话与记忆更新</span></div>
       <div class="hist-list" id="histList"></div>
 
       <details>
-        <summary>展开查看最近一轮 Chronos V9 (H, C) 路由记忆胶囊原文</summary>
-        <pre class="capsule" id="capsuleBox">(尚无路由记录)</pre>
+        <summary>展开查看本次回答参考的历史记录</summary>
+        <pre class="capsule" id="capsuleBox">（暂无参考记录）</pre>
       </details>
       <details style="margin-top:8px;">
-        <summary>展开查看认识论双层仲裁与防投毒遥测 (.v9ek + 0x100 VSP1)</summary>
-        <pre class="capsule" id="placementBox">(等待状态同步)</pre>
+        <summary>展开查看记忆核对与安全保护记录</summary>
+        <pre class="capsule" id="placementBox">（正在读取…）</pre>
       </details>
     </div>
   </div>
@@ -283,72 +283,100 @@ function syncSpeakerOptions(voices, activeSpeaker, defaultVoice) {
   }
 }
 
+// Display-only: turn stored reference entries into a plain bullet list with the local time each was noted.
+function friendlyReferenceList(raw) {
+  const out = [];
+  for (const line of String(raw || "").split("\n")) {
+    const t = line.trim();
+    if (!t || /^\[[^\]]*\]$/.test(t)) continue;
+    const meta = (t.match(/^-?\s*\[([^\]]*)\]/) || [])[1] || "";
+    const body = t.replace(/^-?\s*\[[^\]]*\]\s*/, "").trim();
+    if (!body) continue;
+    const vf = (meta.match(/valid_from=([0-9T:.\-]+Z?)/) || [])[1];
+    let when = "";
+    if (vf) {
+      const d = new Date(vf);
+      if (!isNaN(d)) when = `（记于 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}）`;
+    }
+    out.push(`• ${body}${when}`);
+  }
+  return out.length ? `本次回答参考了 ${out.length} 条记录：\n` + out.join("\n") : "（暂无参考记录）";
+}
+
 function applyStatusSnapshot(s) {
   liveState = s;
   const agName = s.agent_name || "贾维斯", dm = s.disclosure_mode || "METRICS_ONLY";
   const isActiveTurn = (s.status === "THINKING" || s.status === "SPEAKING"), isPending = !!s.active_turn_disclosure_pending;
-  document.title = `${agName} · Chronos V9 全息面板`;
-  document.getElementById("brandBadge").textContent = `${agName} · 本体中枢`;
-  document.getElementById("brandTitle").textContent = `${agName} · Chronos V9 具身持续学习智能体`;
+  document.title = `${agName} · 本地语音助手`;
+  document.getElementById("brandBadge").textContent = `${agName} · 本地助手`;
+  document.getElementById("brandTitle").textContent = `${agName} · 会记事的本地语音助手`;
   if (s.node) {
-    const mInfo = s.models ? `${s.models.asr} + ${s.models.llm}` : `${s.execution_mode || "Native"} · ${s.backend || ""}`;
-    document.getElementById("subNode").textContent = `${s.node} · ${mInfo}`;
+    document.getElementById("subNode").textContent = `${s.node} · 本机离线运行 · 对话与记忆不上传云端`;
   }
-  document.getElementById("pillGen").textContent = `V9 Gen ${s.synced_gen} · H:${s.active_hot_slots} C:${s.cold_total}`;
-  document.getElementById("pillPerf").textContent = `TTFA ${s.last_ttfa_ms || 0}ms · ${s.last_tok_per_s || 0} tok/s`;
-  if (s.boot_stats && s.boot_stats.active_metal_gb) {
-    document.getElementById("pillMem").textContent = `Metal ${s.boot_stats.active_metal_gb} GB · 工具槽 ${s.active_tools}`;
-  } else {
-    const bk = s.backend || s.execution_mode || "Native";
-    document.getElementById("pillMem").textContent = `${bk} · ASR:${s.asr_ready ? "✓" : "–"} TTS:${s.tts_ready ? "✓" : "–"} · 工具槽 ${s.active_tools}`;
-  }
-  document.getElementById("shaBadge").textContent = s.hot_sha256 ? `H-SHA ${s.hot_sha256.slice(0, 12)}…` : "同步中";
+  document.getElementById("pillGen").textContent = `近期记忆 ${s.active_hot_slots || 0} 条 · 历史记录 ${s.cold_total || 0} 条`;
+  document.getElementById("pillPerf").textContent = `响应耗时 ${Math.round(s.last_ttfa_ms || 0)} 毫秒`;
+  document.getElementById("pillMem").textContent = `本机芯片加速 · 语音识别 ${s.asr_ready ? "✓" : "–"} · 语音播报 ${s.tts_ready ? "✓" : "–"}`;
+  document.getElementById("shaBadge").textContent = s.hot_sha256 ? "🔒 记忆已加密保存" : "正在读取…";
 
   const effStatus = (s.lifecycle === "BOOTING") ? "BOOTING" : s.status;
   const stMap = {
-    BOOTING: [`BOOTING · 唤醒大脑 (${s.boot_stage || "LLM"})`, "#a78bfa"],
-    STANDBY: ["STANDBY · 待命监听", "#38bdf8"], LISTENING: ["LISTENING · 正在倾听", "#10b981"],
-    THINKING: [`THINKING · ${s.active_turn_phase || "思考中"}`, "#a78bfa"], SPEAKING: ["SPEAKING · 实时语音播报中", "#38bdf8"]
+    BOOTING: ["正在启动…", "#a78bfa"],
+    STANDBY: ["待命中 · 随时可以叫我", "#38bdf8"], LISTENING: ["正在听您说话", "#10b981"],
+    THINKING: ["正在思考…", "#a78bfa"], SPEAKING: ["正在回答", "#38bdf8"]
   };
   const [stLabel, stCol] = stMap[effStatus] || [effStatus, "#38bdf8"];
   const stEl = document.getElementById("stateTag");
   stEl.textContent = stLabel; stEl.style.borderColor = stCol; stEl.style.color = stCol;
 
   const rem = s.followup_remaining_s || 0;
-  document.getElementById("followupTxt").textContent = rem > 0 ? `免唤醒续聊剩余 ${rem.toFixed(1)}s` : `待唤醒「${s.wake_word || agName}」`;
+  const wakeShown = String(s.wake_word || agName).split(",")[0];
+  document.getElementById("followupTxt").textContent = rem > 0 ? `还可以直接接着说 ${Math.ceil(rem)} 秒` : `喊「${wakeShown}」开始对话`;
   document.getElementById("followupFill").style.width = `${Math.min(100, (rem / 30.0) * 100)}%`;
-  document.getElementById("officeBox").textContent = s.office_summary || s.proprioception || "正在同步 Chronos V9 持续学习本体状态...";
+  document.getElementById("officeBox").textContent = s.office_summary || "正在读取助手状态…";
 
   const ovHeard = s.last_overheard_transcript || "";
   document.getElementById("liveQ").textContent = (ovHeard && !isActiveTurn)
-    ? (`旁听（未触发唤醒词·静音）：${ovHeard}` + (s.last_transcript ? `  |  上轮问：${s.last_transcript}` : ""))
+    ? (`听到（没有喊我名字，未回应）：${ovHeard}` + (s.last_transcript ? `  |  上一个问题：${s.last_transcript}` : ""))
     : (s.last_transcript
       ? `问：${s.last_transcript}`
-      : ((isPending || isActiveTurn) ? "问：（本轮内容待定…）"
-        : (dm === "METRICS_ONLY" ? "问：（仅指标脱敏模式 · 原文已隐藏）" : `问：等待语音唤醒「${s.wake_word || agName}」...`)));
+      : ((isPending || isActiveTurn) ? "问：（正在识别…）"
+        : (dm === "METRICS_ONLY" ? "问：（对话内容已隐藏）" : `问：喊「${wakeShown}」开始提问…`)));
 
   const und = (s.active_turn_tts_underruns || 0) > 0 ? " [播报有卡顿，文字已显示]" : "";
   document.getElementById("liveA").textContent = (s.active_reply_partial && isActiveTurn)
     ? (s.active_reply_partial + und)
     : (s.last_reply ? s.last_reply
-      : ((ovHeard && !isActiveTurn && dm !== "METRICS_ONLY") ? `（闭嘴待命旁听中，说「${s.wake_word || agName}」唤醒回应）`
-        : ((isPending || isActiveTurn) ? "（本轮回答处理中，待披露判定完成…）"
-          : (dm === "METRICS_ONLY" ? "（仅指标脱敏模式 · 回答原文已隐藏）" : `${agName}物理本体中枢已就绪，随时待命。`))));
+      : ((ovHeard && !isActiveTurn && dm !== "METRICS_ONLY") ? `（安静待命中，喊「${wakeShown}」我再回应）`
+        : ((isPending || isActiveTurn) ? "（正在查找相关记录…）"
+          : (dm === "METRICS_ONLY" ? "（隐私模式下已隐藏详细记录）" : `${agName}已就绪，随时为您服务。`))));
 
+  const refCount = s.last_routed_slots || 0;
   document.getElementById("liveMeta").textContent =
-    `ASR ${s.last_asr_ms}ms | 首音 TTFA ${s.last_ttfa_ms}ms | 路由槽 ${s.last_routed_slots} (${s.last_routed_tool})` +
-    (s.last_action ? ` | 动作: ${s.last_action}` : "") +
-    (s.disclosure_pending_mode ? ` | 下一轮生效: ${s.disclosure_pending_mode}` : "") +
-    (s.mic_capture_owner ? ` | 拾音持有: ${s.mic_capture_owner}` : "");
+    (s.last_asr_ms > 0 ? `语音识别 ${Math.round(s.last_asr_ms)} 毫秒 | ` : "") +
+    `响应耗时 ${Math.round(s.last_ttfa_ms || 0)} 毫秒 | ` +
+    (refCount > 0 ? `参考记录：${refCount} 条` : "未读取个人记录") +
+    (s.last_action ? ` | 已执行：${s.last_action}` : "") +
+    (s.disclosure_pending_mode ? " | 显示方式将于下一轮生效" : "");
 
   const capEl = document.getElementById("capsuleBox");
   if (capEl) {
     capEl.textContent = (s.last_routed_capsule && dm === "LAB_SHOWCASE")
-      ? s.last_routed_capsule
-      : (isPending ? "（本轮路由胶囊待定…）" : (dm !== "LAB_SHOWCASE" ? "（当前披露档位已隐藏记忆胶囊原文）" : "(尚无路由记录)"));
+      ? friendlyReferenceList(s.last_routed_capsule)
+      : (isPending ? "（正在查找相关记录…）" : (dm !== "LAB_SHOWCASE" ? "（隐私模式下已隐藏详细记录）" : "（暂无参考记录）"));
   }
   const pb = document.getElementById("placementBox");
-  if (pb) pb.textContent = (s.epistemic_telemetry || s.placement) ? JSON.stringify(s.epistemic_telemetry || s.placement, null, 2) : "(等待状态同步)";
+  if (pb) {
+    const t = s.epistemic_telemetry;
+    pb.textContent = t
+      ? [
+          `快速核对：${t.tier1_fast_kernel_invocations || 0} 次`,
+          `深度核对：${t.tier2_latent_arbiter_invocations || 0} 次`,
+          `已按新消息更正的旧记忆：${t.partial_span_supersede_edges || 0} 条`,
+          `互相矛盾、等待确认的记忆：${t.hard_contradict_edges || 0} 条`,
+          `外部不可信信息篡改个人记忆：${t.external_untrusted_overwrite_leaks || 0} 次`,
+        ].join("\n")
+      : "（正在读取…）";
+  }
 
   syncSpeakerOptions(s.tts_voices, s.speaker, s.tts_default_voice);
   const discBtn = document.getElementById("discBtn");
@@ -356,10 +384,10 @@ function applyStatusSnapshot(s) {
     const remS = s.disclosure_remaining_s || 0;
     const mm = Math.floor(remS / 60), ss = String(remS % 60).padStart(2, "0");
     const [bTxt, bCol] = dm === "METRICS_ONLY"
-      ? ["🔒 仅指标脱敏 · 点击切至公开文本", "var(--gold)"]
+      ? ["🔒 只显示统计 · 点击显示对话", "var(--gold)"]
       : (dm === "PUBLIC_TEXT_PRIVATE_BADGE"
-        ? ["🛡 公私分流显示 · 点击切至全显原文", "var(--cyan)"]
-        : [remS > 0 ? `👁 展示模式 (${mm}:${ss} 后回退) · 点击恢复仅指标` : "👁 原文展演全显 · 点击恢复仅指标", "var(--emerald)"]);
+        ? ["🛡 显示对话（隐私自动遮挡）· 点击完整显示", "var(--cyan)"]
+        : [remS > 0 ? `👁 演示模式（${mm}:${ss} 后恢复）· 点击只显示统计` : "👁 完整显示 · 点击只显示统计", "var(--emerald)"]);
     discBtn.textContent = bTxt; discBtn.style.borderColor = bCol; discBtn.style.color = bCol;
   }
   const discSel = document.getElementById("discSelect");
@@ -372,10 +400,10 @@ function applyStatusSnapshot(s) {
   }
   document.getElementById("histList").innerHTML = (s.history || []).map(h => `
     <div class="hist-item">
-      <div style="color:var(--muted);font-size:11px;">[${escHtml(h.ts_local || h.ts_cst || "")}] ${escHtml(h.source)} · Gen ${escHtml(h.synced_gen)}${h.learned_gen ? ' → 写入 Gen ' + escHtml(h.learned_gen) : ''} · TTFA ${escHtml(h.ttfa_ms)}ms</div>
+      <div style="color:var(--muted);font-size:11px;">[${escHtml(h.ts_local || h.ts_cst || "")}] ${/voice|vpio|audio|ptt|barge/i.test(String(h.source || "")) ? "语音对话" : "文字提问"} · 响应耗时 ${escHtml(Math.round(h.ttfa_ms || 0))} 毫秒${h.learned_gen ? ' · 已记住新内容' : ''}</div>
       <div style="color:var(--gold);">问：${escHtml(h.transcript)}</div>
       <div>答：${escHtml(h.reply)}</div>
-      ${h.action ? `<div style="color:var(--emerald);font-size:11.5px;">⚡ 具身动作：${escHtml(h.action)}</div>` : ""}
+      ${h.action ? `<div style="color:var(--emerald);font-size:11.5px;">⚡ 已执行：${escHtml(h.action)}</div>` : ""}
     </div>`).join("");
 }
 
@@ -506,7 +534,7 @@ async function startPtt() {
     src.connect(procNode);
     procNode.connect(audioCtx.destination);
     pttBtn.classList.add("rec");
-    pttBtn.textContent = "🔴 松开发送 (正在倾听...)";
+    pttBtn.textContent = "🔴 松开发送（正在听您说话…）";
   } catch (err) {
     pttActive = false;
     alert("浏览器麦克风不可用: " + err.message);
@@ -522,7 +550,7 @@ async function stopPtt() {
     return;
   }
   pttBtn.classList.remove("rec");
-  pttBtn.textContent = "⏳ 识别与思考中...";
+  pttBtn.textContent = "⏳ 正在识别并思考…";
   procNode.disconnect();
   mediaStream.getTracks().forEach(t => t.stop());
   const sr = audioCtx.sampleRate;
@@ -589,7 +617,7 @@ async function toggleDuplex() {
     if (dxCtx) await dxCtx.close();
     dxCtx = null;
     btn.classList.remove("rec");
-    btn.textContent = "🟢 开启全双工连续对话 (WebAudio 免唤醒打断)";
+    btn.textContent = "🟢 开启连续对话（可随时插话）";
     return;
   }
   try {
@@ -603,7 +631,7 @@ async function toggleDuplex() {
     dxPreRoll = []; dxCaptured = []; dxRecording = false; dxAbove = 0; dxSilent = 0;
     duplexOn = true;
     btn.classList.add("rec");
-    btn.textContent = "🔴 全双工连续监听中 (直接说话·随时打断)";
+    btn.textContent = "🔴 连续对话中（直接说话，可随时插话）";
 
     dxProc.onaudioprocess = e => {
       if (!duplexOn) return;

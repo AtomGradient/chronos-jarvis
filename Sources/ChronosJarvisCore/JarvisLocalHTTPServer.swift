@@ -489,15 +489,19 @@ public final class JarvisLocalHTTPServer: @unchecked Sendable {
                 let chunkHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                 guard let hdrData = chunkHdr.data(using: .utf8), Self.sendAll(fd: fd, data: hdrData) else { return }
                 let turnEpoch = engine.currentEpoch()
-                _ = try engine.synthesizePCM24kInt16(text: turn.cleanAnswer) { pcmChunk in
-                    if self.engine.currentEpoch() != turnEpoch { return false }
-                    if pcmChunk.isEmpty { return true }
-                    let hexLen = String(format: "%x\r\n", pcmChunk.count)
-                    guard let pre = hexLen.data(using: .utf8),
-                          let post = "\r\n".data(using: .utf8) else { return false }
-                    return Self.sendAll(fd: fd, data: pre)
-                        && Self.sendAll(fd: fd, data: pcmChunk)
-                        && Self.sendAll(fd: fd, data: post)
+                do {
+                    _ = try engine.synthesizePCM24kInt16(text: turn.cleanAnswer) { pcmChunk in
+                        if self.engine.currentEpoch() != turnEpoch { return false }
+                        if pcmChunk.isEmpty { return true }
+                        let hexLen = String(format: "%x\r\n", pcmChunk.count)
+                        guard let pre = hexLen.data(using: .utf8),
+                              let post = "\r\n".data(using: .utf8) else { return false }
+                        return Self.sendAll(fd: fd, data: pre)
+                            && Self.sendAll(fd: fd, data: pcmChunk)
+                            && Self.sendAll(fd: fd, data: post)
+                    }
+                } catch {
+                    fputs("[ChronosJarvisDaemon] turn_stream TTS clause error: \(error.localizedDescription)\n", stderr)
                 }
                 if let eof = "0\r\n\r\n".data(using: .utf8) {
                     _ = Self.sendAll(fd: fd, data: eof)
